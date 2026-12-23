@@ -2292,7 +2292,7 @@ test('UnifiedDefaultsSection renders workflow mode, parallel badge, Handoff cycl
   } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
 });
 
-test('inline AI Factory card offers 1-click Merge + Push to baseBranch on finalization and hides empty «В работе»', async () => {
+test('inline AI Factory card offers 1-click local Merge to baseBranch without push on finalization and hides empty «В работе»', async () => {
   const s = snapshot({
     phase: 'done',
     worktree: {
@@ -2317,7 +2317,7 @@ test('inline AI Factory card offers 1-click Merge + Push to baseBranch on finali
         return {
           ok: true,
           merged: true,
-          pushed: true,
+          pushed: false,
           checkedOutBaseBranch: true,
           sourceBranch: 'feature/redesign',
           baseBranch: 'main',
@@ -2342,19 +2342,18 @@ test('inline AI Factory card offers 1-click Merge + Push to baseBranch on finali
       target: s.target!.path,
       phase: s.phase,
       fingerprint: s.fingerprint,
-      push: true,
     });
-    await slot.findByText(/слита в main \(1234567\) и отправлена на origin · текущая ветка теперь main/i);
+    await slot.findByText(/слита в main \(1234567\) локально · текущая ветка теперь main\. На GitHub не отправляется: git push — отдельно, вручную/i);
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('inline AI Factory card surfaces pushError when alreadyUpToDate=true and re-push fails', async () => {
+test('inline AI Factory card reports an already merged branch as local when alreadyUpToDate=true', async () => {
   const s = snapshot({
     phase: 'done',
     worktree: {
       hasUncommitted: false,
       hasTrackedUncommitted: false,
-      branch: 'feature/repush-fail',
+      branch: 'feature/already-merged',
       baseBranch: 'main',
       aheadOfBase: 1,
     },
@@ -2371,10 +2370,10 @@ test('inline AI Factory card surfaces pushError when alreadyUpToDate=true and re
         merged: false,
         pushed: false,
         alreadyUpToDate: true,
-        sourceBranch: 'feature/repush-fail',
+        sourceBranch: 'feature/already-merged',
         baseBranch: 'main',
         mergeCommitSha: 'abcdef1234567',
-        pushError: 'non-fast-forward',
+        pushError: null,
         error: null,
       }),
     },
@@ -2382,11 +2381,11 @@ test('inline AI Factory card surfaces pushError when alreadyUpToDate=true and re
   try {
     const mergeBtn = await slot.findByRole('button', { name: 'Слить в main' });
     fireEvent.click(mergeBtn);
-    await slot.findByText(/push не удался: non-fast-forward/i);
+    await slot.findByText(/уже слита в main локально\. На GitHub не отправляется/i);
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('inline AI Factory card hides 1-click Merge + Push button when a blocking FAIL check is active', async () => {
+test('inline AI Factory card hides 1-click Merge button when a blocking FAIL check is active', async () => {
   const s = snapshot({
     phase: 'done',
     worktree: {

@@ -5914,14 +5914,14 @@ export default async function plugin(bb: BbPluginApi) {
             );
           }
 
-          bb.log.info(`[FIX] aif-chat: mergeToBase executing thread=${input.threadId} source=${authoritativeSource} base=${authoritativeBase} push=${input.push}`);
+          bb.log.info(`[FIX] aif-chat: mergeToBase executing thread=${input.threadId} source=${authoritativeSource} base=${authoritativeBase}`);
           const result = await host.call(
             'mergeToBase',
             cleanRpcObject({
               root: initialRoot,
               sourceBranch: authoritativeSource,
               baseBranch: authoritativeBase,
-              push: input.push,
+              push: false,
               expectedBaseWorktreePath: inspected.targets.baseWorktreePath,
               ...(inspected.targets.sourceSha ? { expectedSourceSha: inspected.targets.sourceSha } : {}),
             }),
@@ -6715,14 +6715,14 @@ export default async function plugin(bb: BbPluginApi) {
         }
 
         const expectedSourceSha = lockedHeadSha ?? expectedHeadSha ?? inspectedSourceSha ?? undefined;
-        bb.log.info(`[FIX] aif-chat: mergeToBase executing thread=${input.threadId} source=${authoritativeSource} base=${authoritativeBase} push=${input.push}`);
+        bb.log.info(`[FIX] aif-chat: mergeToBase executing thread=${input.threadId} source=${authoritativeSource} base=${authoritativeBase}`);
         const result = await host.call(
           'mergeToBase',
           cleanRpcObject({
             root: effectiveRoot,
             sourceBranch: authoritativeSource,
             baseBranch: authoritativeBase,
-            push: input.push,
+            push: false,
             expectedBaseWorktreePath: inspected.targets.baseWorktreePath,
             ...(expectedSourceSha ? { expectedSourceSha } : {}),
           }),

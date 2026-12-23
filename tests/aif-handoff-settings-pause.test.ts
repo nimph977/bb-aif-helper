@@ -5904,3 +5904,111 @@ test('round-20 regressions (Handoff): R20-01 turn.failed payload.threadId, R20-0
     await ws.cleanup();
   }
 });
+
+for (const card of ['AI Factory', 'Handoff'] as const) {
+  test(`mergeToBase from the ${card} card merges a real repository locally and never runs git push`, async () => {
+    const ws = await createTempWorkspace();
+    const origin = await fs.mkdtemp(path.join(os.tmpdir(), 'aifh-merge-origin-'));
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+    const { hostContract } = await import('../src/contract.ts');
+    const { inspectMergeTargets, mergeBranchToBase } = await import('../src/workspace/git-merge.ts');
+    const { collectSnapshot } = await import('../src/project/reader.ts');
+    const h = await createSettingsHarness({
+      root: ws.root,
+      onInspectMergeTargets: input => inspectMergeTargets(input),
+      onMergeToBase: input => mergeBranchToBase(hostContract.mergeToBase.input.parse(input)),
+      onCollect: input => collectSnapshot(input as Parameters<typeof collectSnapshot>[0]),
+    });
+    try {
+      const planPath = '.ai-factory/plans/demo.md';
+      const branch = 'feature/demo';
+      await fs.writeFile(path.join(ws.root, planPath), '# Demo Plan\n\n- [x] Task 1: Implement feature\n');
+      execFileSync('git', ['init', '--bare', '-b', 'main', origin], { stdio: 'ignore' });
+      execFileSync('git', ['init', '-b', 'main', ws.root], { stdio: 'ignore' });
+      for (const [key, value] of [['user.name', 'Test'], ['user.email', 'test@example.com'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) {
+        git(ws.root, 'config', key!, value!);
+      }
+      git(ws.root, 'add', '.');
+      git(ws.root, 'commit', '--no-verify', '-m', 'init');
+      git(ws.root, 'remote', 'add', 'origin', origin);
+      git(ws.root, 'push', '-u', 'origin', 'main');
+      const originBefore = git(origin, 'rev-parse', 'refs/heads/main');
+      // git runs pre-push for every push attempt, even one the remote would reject.
+      const pushMarker = path.join(ws.root, '.git', 'push-attempted');
+      const hook = path.join(ws.root, '.git', 'hooks', 'pre-push');
+      await fs.mkdir(path.dirname(hook), { recursive: true });
+      await fs.writeFile(hook, '#!/bin/sh\n: > "$(git rev-parse --git-dir)/push-attempted"\n', { mode: 0o755 });
+      git(ws.root, 'config', 'core.hooksPath', path.dirname(hook));
+      git(ws.root, 'push', '--dry-run', 'origin', 'main');
+      await fs.access(pushMarker);
+      await fs.rm(pushMarker);
+
+      const commitFeature = async (name: string) => {
+        await fs.writeFile(path.join(ws.root, name), `${name}\n`);
+        git(ws.root, 'add', name);
+        git(ws.root, 'commit', '--no-verify', '-m', name);
+      };
+      git(ws.root, 'switch', '-c', branch);
+      await commitFeature('one.txt');
+
+      if (card === 'Handoff') {
+        await h.rpc('enableHandoff', { threadId: 'thr_parent', previous: null });
+        h.setThreadEvents('thr_parent', [
+          { seq: 1, type: 'client/turn/requested', scope: { kind: 'turn', turnId: 'turn_1' }, data: { requestId: 'req_1', initiator: 'user', input: [{ type: 'text', text: 'Local merge', mentions: [] }] } },
+          { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'turn_1' }, data: { clientRequestId: 'req_1' } },
+        ]);
+        let view: any;
+        await waitUntil(async () => {
+          view = await h.rpc('handoffStatus', { threadId: 'thr_parent' });
+          return Boolean(view?.id) && ['blocked_external', 'done', 'backlog', 'plan_ready', 'review'].includes(view.status);
+        });
+        forceTaskState(view.id, { status: 'done', branchName: branch, worktreePath: null, planPath, autoQueueCommitStatus: null, paused: true });
+      }
+
+      const press = async (extra: { push?: boolean } = {}) => {
+        const snap = card === 'AI Factory' ? await h.rpc('status', { threadId: 'thr_parent', force: true }) : null;
+        return h.rpc('mergeToBase', {
+          threadId: 'thr_parent',
+          sourceBranch: branch,
+          baseBranch: 'main',
+          ...(snap ? { target: snap.target?.path ?? '', phase: snap.phase, fingerprint: snap.fingerprint } : {}),
+          ...extra,
+        });
+      };
+      const ahead = async () => card === 'Handoff'
+        ? (await h.rpc('handoffStatus', { threadId: 'thr_parent' })).aheadOfBase
+        : (await h.rpc('status', { threadId: 'thr_parent', force: true })).worktree.aheadOfBase;
+      const assertMerged = async (res: any) => {
+        assert.equal(res.ok, true, res.error ?? undefined);
+        assert.equal(res.merged, true);
+        assert.equal(res.pushed, false);
+        assert.equal(res.pushError, null);
+        assert.equal(git(ws.root, 'rev-parse', 'refs/heads/main'), git(ws.root, 'rev-parse', `refs/heads/${branch}`));
+        assert.equal(await ahead(), 0, 'card must see the branch as merged');
+      };
+
+      assert.equal(await ahead(), 1);
+      await assertMerged(await press());
+
+      // An older open card may still send push: true; the server must ignore it.
+      git(ws.root, 'switch', branch);
+      await commitFeature('two.txt');
+      await assertMerged(await press({ push: true }));
+
+      // Repeat click: main is ahead of origin/main, nothing left to merge, still no push.
+      const mainSha = git(ws.root, 'rev-parse', 'refs/heads/main');
+      const again = await press({ push: true });
+      assert.equal(again.pushed, false);
+      assert.equal(again.merged, false);
+      assert.equal(again.ok, card === 'Handoff', 'AI Factory card is already on main and refuses the stale branch');
+      assert.equal(git(ws.root, 'rev-parse', 'refs/heads/main'), mainSha);
+
+      assert.equal(git(origin, 'rev-parse', 'refs/heads/main'), originBefore);
+      await assert.rejects(fs.access(pushMarker), 'git push must never be attempted');
+    } finally {
+      await h.cleanup();
+      await ws.cleanup();
+      await fs.rm(origin, { recursive: true, force: true });
+    }
+  });
+}

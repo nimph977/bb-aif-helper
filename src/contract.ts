@@ -183,7 +183,7 @@ export const hostContract = defineRpcContract({
       root: z.string().min(1).max(4096),
       sourceBranch: z.string().min(1).max(250).optional(),
       baseBranch: z.string().min(1).max(250),
-      push: z.boolean().default(true),
+      push: z.boolean().default(false),
       expectedBaseWorktreePath: z.string().min(1).max(4096).nullable().optional(),
       expectedSourceSha: z.string().regex(/^[0-9a-f]{7,64}$/i).optional(),
     }).strict(),
@@ -445,7 +445,8 @@ export const rpcContract = defineRpcContract({
       target: z.string().max(1000).optional(),
       phase: phaseSchema.optional(),
       fingerprint: z.string().min(1).max(200).optional(),
-      push: z.boolean().default(true),
+      /** Accepted from already open older cards but ignored: the merge buttons never push. */
+      push: z.boolean().optional(),
     }).strict(),
     output: mergeToBaseResultSchema,
     experimental_retryable: false,
