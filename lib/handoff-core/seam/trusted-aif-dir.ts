@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, parse, relative, resolve, sep } from "node:path";
 
 export const AIF_DIR = ".ai-factory";
@@ -66,11 +66,43 @@ export function locateAifPath(
     : { base: realRoot, segments, trusted: false };
 }
 
-/** Links inside the external folder are forbidden, and that includes its `config.yaml`, dangling or not. */
-export function assertTrustedConfigNotLinked(target: string): void {
+/** Crosses the host RPC as the error name, so the server can tell this refusal from any other config error. */
+export const AIF_CONFIG_REFUSED = "AifConfigRefusedError";
+
+/** Shown to the owner as is, in the card and as the pause reason. */
+export const AIF_LINK_REFUSED =
+  "Ссылка .ai-factory в этой рабочей копии не разрешена, поэтому config.yaml по ней не прочитан. Она должна вести внутрь общей папки из настройки плагина trustedAifDirs. Другой вариант — обычная папка вместо ссылки.";
+
+function refuse(message: string): never {
+  const error = new Error(message);
+  error.name = AIF_CONFIG_REFUSED;
+  throw error;
+}
+
+function isAifLink(realRoot: string): boolean {
+  return lstatSync(resolve(realRoot, AIF_DIR), { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+}
+
+/** True when `.ai-factory` is a link, wherever it points, that the owner has not allowed for this checkout. */
+export function isRefusedAifLink(realRoot: string, trusted: TrustedAifDirs): boolean {
+  return isAifLink(realRoot) && !resolveTrustedAifDir(realRoot, trusted);
+}
+
+/**
+ * Must run before handoff-core reads `.ai-factory/config.yaml`: the core opens it by path and would
+ * follow the link. A regular folder, a missing one and a missing checkout are left to the core.
+ * Returns the external folder the config will come from, or null when `.ai-factory` is not a link.
+ */
+export function assertAifConfigAllowed(root: string, trusted: TrustedAifDirs): string | null {
+  if (!existsSync(root)) return null;
+  const realRoot = realpathSync(root);
+  if (!isAifLink(realRoot)) return null;
+  const target = resolveTrustedAifDir(realRoot, trusted);
+  if (!target) refuse(AIF_LINK_REFUSED);
   if (lstatSync(resolve(target, "config.yaml"), { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new Error("config.yaml in the linked .ai-factory folder must not be a symbolic link");
+    refuse("Файл config.yaml в папке, на которую ведёт .ai-factory, сам является ссылкой. Замените его обычным файлом.");
   }
+  return target;
 }
 
 /**

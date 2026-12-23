@@ -1287,6 +1287,45 @@ test("coordinator preserves autoReviewState across implementing -> review rework
   assert.ok(comments.some((c) => c.message.includes("Outcome: success")));
 });
 
+for (const { name, status, branchName, isFix } of [
+  { name: "a task with a branch", status: "implementing", branchName: "feature/swapped", isFix: false },
+  { name: "a task without a branch at plan check", status: "plan_ready", branchName: null, isFix: false },
+  { name: "a fix task at implementation", status: "implementing", branchName: null, isFix: true },
+  { name: "a task without a branch at Verify", status: "verify", branchName: null, isFix: false },
+  { name: "a task without a branch at Review", status: "review", branchName: null, isFix: false },
+] as const) {
+  test(`a .ai-factory link swapped in mid-run pauses ${name} with the reason, before git and before an agent starts`, async (t) => {
+    const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [], { gitRepo: true });
+    const task = await createTask({ projectId: project.id, title: "Swapped link", description: "Desc", autoMode: true, useSubagents: false, isFix });
+    assert.ok(task);
+    handoffTaskExecution({
+      taskId: task.id,
+      executionOwner: "ai",
+      expectedOwnershipRevision: task.ownershipRevision,
+      expectedExecutionOwner: task.executionOwner,
+      expectedStatus: task.status,
+      actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+      reason: "test",
+    });
+    runGit(projectRoot, ["branch", "feature/swapped"]);
+    // Plain bullets: a ready checklist would let the plan checker finish without an agent.
+    updateTaskStatus(task.id, status, { plan: "# Plan\n- Do the first thing\n- Do the second thing" });
+    if (branchName) setTaskFields(task.id, { branchName });
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "aifh-foreign-"));
+    t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(outside, "config.yaml"), "git:\n  enabled: false\n");
+    fs.rmSync(path.join(projectRoot, ".ai-factory"), { recursive: true, force: true });
+    fs.symlinkSync(outside, path.join(projectRoot, ".ai-factory"), process.platform === "win32" ? "junction" : "dir");
+
+    await pollAndProcess();
+    const row = findTaskById(task.id);
+    assert.equal(row?.status, "blocked_external");
+    assert.match(row?.blockedReason ?? "", /настройки плагина trustedAifDirs/);
+    assert.equal(spawnedCalls.length, 0);
+    assert.equal(runGit(projectRoot, ["branch", "--show-current"]), "main");
+  });
+}
+
 test("runReviewer and handleAutoReviewGate honor per-task runSecurityAudit=false and reviewStrategy=full_re_review overrides", async (t) => {
   const prevId = createAutoReviewFindingId("code_review", "Fix edge case A");
   const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [

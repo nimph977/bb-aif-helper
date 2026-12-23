@@ -77,7 +77,8 @@ import {
   listManualReviewWaitingTasks,
   markHandoffLinkImported,
   overlayDelegationPendingSync,
-  projectConfigToHandoffLayer,
+  isProjectConfigRefusedResult,
+  projectConfigResultToHandoffLayer,
   projectConfigToInheritedGit,
   promotePreTaskProfile,
   readPendingDelegationSync,
@@ -3750,6 +3751,8 @@ export default async function plugin(bb: BbPluginApi) {
     delegation: DelegationState | null;
     projectConfigLayer: HandoffProfile | null;
     projectConfigUnavailable: boolean;
+    /** Set when the host refused to read the config behind a `.ai-factory` link that is not allowed. */
+    projectConfigRefusal: string | null;
     inheritedVerify: 'normal' | 'strict' | 'lenient';
     inheritedGit: ProjectGit;
     effective: HandoffSettings;
@@ -3776,6 +3779,7 @@ export default async function plugin(bb: BbPluginApi) {
         delegation: null,
         projectConfigLayer: null,
         projectConfigUnavailable: false,
+        projectConfigRefusal: null,
         inheritedVerify: 'normal',
         inheritedGit: DEFAULT_PROJECT_GIT,
         effective,
@@ -3800,6 +3804,7 @@ export default async function plugin(bb: BbPluginApi) {
     let delegation: DelegationState | null = null;
     let projectConfigLayer: HandoffProfile | null = null;
     let projectConfigUnavailable = false;
+    let projectConfigRefusal: string | null = null;
     let inheritedVerify: 'normal' | 'strict' | 'lenient' = 'normal';
     let inheritedGit: ProjectGit = DEFAULT_PROJECT_GIT;
 
@@ -3811,12 +3816,13 @@ export default async function plugin(bb: BbPluginApi) {
       if (rawDel) {
         delegation = overlayDelegationPendingSync(rawDel, await readEffectivePendingDelegationSync(scoped.workspace.hostId, scoped.workspace.path));
       }
+      projectConfigLayer = projectConfigResultToHandoffLayer(cfgRes);
       if (cfgRes?.ok) {
-        projectConfigLayer = projectConfigToHandoffLayer(cfgRes.value);
         inheritedVerify = cfgRes.value.workflow.verify_mode;
         inheritedGit = projectConfigToInheritedGit(cfgRes.value);
       } else {
         projectConfigUnavailable = true;
+        if (cfgRes && isProjectConfigRefusedResult(cfgRes)) projectConfigRefusal = cfgRes.error.message;
       }
     }
 
@@ -3895,6 +3901,7 @@ export default async function plugin(bb: BbPluginApi) {
       delegation,
       projectConfigLayer,
       projectConfigUnavailable,
+      projectConfigRefusal,
       inheritedVerify,
       inheritedGit,
       effective,
@@ -4243,7 +4250,7 @@ export default async function plugin(bb: BbPluginApi) {
       const cfgRes = rootPath && hostId
         ? await host.call('hwaGetProjectConfig', { projectRoot: rootPath }, { hostId }).catch(() => null)
         : null;
-      const projectConfigLayer = cfgRes?.ok ? projectConfigToHandoffLayer(cfgRes.value) : null;
+      const projectConfigLayer = projectConfigResultToHandoffLayer(cfgRes);
 
       const effective = resolveEffectiveSettings({
         global: globalProfile,
@@ -4333,7 +4340,7 @@ export default async function plugin(bb: BbPluginApi) {
       const cfgRes = rootPath && hostId
         ? await host.call('hwaGetProjectConfig', { projectRoot: rootPath }, { hostId }).catch(() => null)
         : null;
-      const projectConfigLayer = cfgRes?.ok ? projectConfigToHandoffLayer(cfgRes.value) : null;
+      const projectConfigLayer = projectConfigResultToHandoffLayer(cfgRes);
 
       const { seed, parentProviderId } = await resolveSeedForThreadOrProject(parentThreadId, bbProjectId || null);
 
@@ -5434,7 +5441,8 @@ export default async function plugin(bb: BbPluginApi) {
         }
         if (!bundle.workspace || bundle.projectConfigUnavailable) {
           return rejectMerge(
-            'Не удалось прочитать конфигурацию проекта (.ai-factory/config.yaml) для определения базовой ветки. Повторите слияние позже.',
+            bundle.projectConfigRefusal ??
+              'Не удалось прочитать конфигурацию проекта (.ai-factory/config.yaml) для определения базовой ветки. Повторите слияние позже.',
             '',
             '',
             'handoff_project_config_unavailable',
@@ -5606,7 +5614,8 @@ export default async function plugin(bb: BbPluginApi) {
           ) {
             await persistHandoffEventHistoryBestEffort();
             return rejectMerge(
-              'Настройки проекта Handoff стали недоступны или изменились во время проверки. Обновите состояние и повторите слияние.',
+              lockedBundle.projectConfigRefusal ??
+                'Настройки проекта Handoff стали недоступны или изменились во время проверки. Обновите состояние и повторите слияние.',
               authoritativeSource,
               authoritativeBase,
               'handoff_checkout_changed',
@@ -7503,6 +7512,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       const bridgeView = handoffCore.threadBridge.view(input.threadId);
       const bundle = await readHandoffSettingsBundle({ threadId: input.threadId, scope: 'task' });
+      if (bundle.projectConfigRefusal) throw new Error(bundle.projectConfigRefusal);
       const calls = listCallsForTask(db, task.id);
       const block = await buildHandoffBlockInfo({
         task,
@@ -7910,6 +7920,13 @@ export default async function plugin(bb: BbPluginApi) {
           throw new Error(`Этот план уже выполняется в другом чате (${elsewhereHit.title ?? elsewhereHit.threadId}). Дождитесь завершения или откройте тот чат.`);
         }
 
+        // Best-effort project config read; defaults stay safe. A refused `.ai-factory` link stops the launch
+        // here, before a thread is created: its plan would otherwise look like a missing file.
+        const cfgRes = await host
+          .call('hwaGetProjectConfig', { projectRoot: rootPath }, { hostId: environment.hostId })
+          .catch(() => null);
+        if (cfgRes && isProjectConfigRefusedResult(cfgRes)) throw new Error(cfgRes.error.message);
+
         const readRes = await host.call(
           'hwaReadTextFile',
           { projectRoot: rootPath, targetPath: cleanPlanPath },
@@ -7923,21 +7940,8 @@ export default async function plugin(bb: BbPluginApi) {
           throw new Error(`Файл плана «${cleanPlanPath}» не найден или пуст.`);
         }
 
-        let baseBranch = 'main';
-        let fixPlanPath = '.ai-factory/FIX_PLAN.md';
-        try {
-          const cfgRes = await host.call(
-            'hwaGetProjectConfig',
-            { projectRoot: rootPath },
-            { hostId: environment.hostId },
-          );
-          if (cfgRes.ok) {
-            baseBranch = cfgRes.value.git.base_branch || 'main';
-            fixPlanPath = cfgRes.value.paths.fix_plan || '.ai-factory/FIX_PLAN.md';
-          }
-        } catch {
-          // Best-effort project config read; defaults stay safe.
-        }
+        const baseBranch = (cfgRes?.ok && cfgRes.value.git.base_branch) || 'main';
+        const fixPlanPath = (cfgRes?.ok && cfgRes.value.paths.fix_plan) || '.ai-factory/FIX_PLAN.md';
 
         const isFix = input.planKind === 'fix' || cleanPlanPath === fixPlanPath;
         let branchName: string | null = null;

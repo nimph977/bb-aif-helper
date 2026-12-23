@@ -32,15 +32,15 @@ import {
   validateBranchName,
   workingTreeClean,
 } from "../shared/gitIsolation.js";
-import { getProjectConfig } from "../shared/projectConfig.js";
+import { clearProjectConfigCache, getProjectConfig } from "../shared/projectConfig.js";
 import { getCanonicalPlanPath } from "../shared/planFile.js";
 import { writeHandoffLog } from "./log-sink.js";
 import {
-  assertTrustedConfigNotLinked,
+  AIF_DIR,
+  assertAifConfigAllowed,
+  isRefusedAifLink,
   isStrictlyInsideRoot,
-  keepsAifLink,
   locateAifPath,
-  resolveTrustedAifDir,
   type TrustedAifDirs,
 } from "./trusted-aif-dir.js";
 import type {
@@ -172,23 +172,23 @@ function resolveContainedPath(
   }
 
   const candidate = resolve(realRoot, targetPath);
-  if (trusted?.length) {
-    // An absolute target may be spelled through a non-canonical projectRoot.
-    const viaInputRoot = relative(resolve(projectRoot), resolve(projectRoot, targetPath));
-    const relTarget = [viaInputRoot, relative(realRoot, candidate)].find(
-      (rel) => rel && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`),
-    );
-    const located = relTarget ? locateAifPath(realRoot, relTarget, trusted) : null;
-    if (located?.trusted) {
-      try {
-        assertNoSymlinkSegments(located.base, located.segments, targetPath, "any");
-        const target = realpathSync(resolve(located.base, ...located.segments));
-        return target === located.base || isStrictlyInsideRoot(located.base, target) ? target : null;
-      } catch {
-        return null;
-      }
+  // An absolute target may be spelled through a non-canonical projectRoot.
+  const viaInputRoot = relative(resolve(projectRoot), resolve(projectRoot, targetPath));
+  const relTarget = [viaInputRoot, relative(realRoot, candidate)].find(
+    (rel) => rel && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`),
+  );
+  const located = relTarget ? locateAifPath(realRoot, relTarget, trusted) : null;
+  if (located?.trusted) {
+    try {
+      assertNoSymlinkSegments(located.base, located.segments, targetPath, "any");
+      const target = realpathSync(resolve(located.base, ...located.segments));
+      return target === located.base || isStrictlyInsideRoot(located.base, target) ? target : null;
+    } catch {
+      return null;
     }
   }
+  // A link that was not allowed is refused wherever it points, inside the checkout too.
+  if (located?.segments[0] === AIF_DIR && isRefusedAifLink(realRoot, trusted)) return null;
   let realTarget: string;
   try {
     realTarget = realpathSync(candidate);
@@ -234,6 +234,29 @@ function assertNoSymlinkSegments(
   }
 }
 
+const configSources = new Map<string, string | null>();
+
+/**
+ * Runs before every handoff-core call that reads the config. The core caches it by checkout and file time
+ * only, so when the link has moved to another project's folder the cached config must go.
+ */
+function checkAifConfig(projectRoot: string, trusted: TrustedAifDirs): void {
+  const source = assertAifConfigAllowed(projectRoot, trusted);
+  if (configSources.get(projectRoot) === source) return;
+  clearProjectConfigCache(projectRoot);
+  configSources.set(projectRoot, source);
+}
+
+/** The same check for the coordinator's yes/no questions, which must not fail: see their handlers. */
+function mayReadAifConfig(projectRoot: string, trusted: TrustedAifDirs): boolean {
+  try {
+    checkAifConfig(projectRoot, trusted);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveContainedCanonicalPlanTarget(input: {
   projectRoot: string;
   isFix: boolean;
@@ -248,6 +271,8 @@ function resolveContainedCanonicalPlanTarget(input: {
   if (!statSync(realRoot).isDirectory()) {
     throw new Error(`projectRoot must be an existing directory: ${input.projectRoot}`);
   }
+
+  checkAifConfig(input.projectRoot, input.trustedAifDirs);
 
   const resolvedInputRoot = resolve(input.projectRoot);
   const canonicalPath = getCanonicalPlanPath({
@@ -277,10 +302,7 @@ function resolveContainedCanonicalPlanTarget(input: {
   }
 
   assertNoSymlinkSegments(base, segments, canonicalPath);
-  if (trusted) {
-    assertTrustedConfigNotLinked(base);
-    assertSharedPlanFile(input.projectRoot, relFromRoot, canonicalPath);
-  }
+  if (trusted) assertSharedPlanFile(input.projectRoot, relFromRoot, canonicalPath);
   return { canonicalPath, realTargetPath };
 }
 
@@ -397,12 +419,18 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaProjectUsesSharedBranchIsolation: (input) =>
     runGuarded("hwaProjectUsesSharedBranchIsolation", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      // The coordinator asks this on every poll for every project, so an error here would stop the queues of
+      // the others. Without reading the config the answer is the careful one: run one task at a time. The
+      // stage itself is then refused before it touches git.
+      if (!mayReadAifConfig(input.projectRoot, input.trustedAifDirs)) return true;
       return projectUsesSharedBranchIsolation(input.projectRoot, input.gitOverride);
     }),
 
   hwaProjectSupportsTaskWorktrees: (input) =>
     runGuarded("hwaProjectSupportsTaskWorktrees", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      // As above: no task worktrees for a checkout whose config may not be read.
+      if (!mayReadAifConfig(input.projectRoot, input.trustedAifDirs)) return false;
       return projectSupportsTaskWorktrees(input.projectRoot, input.gitOverride);
     }),
 
@@ -430,6 +458,7 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaEnsureFeatureBranch: (input) =>
     runGuarded("hwaEnsureFeatureBranch", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      checkAifConfig(input.projectRoot, input.trustedAifDirs);
       const res = ensureFeatureBranch(input);
       return {
         action: res.action,
@@ -441,6 +470,7 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaRestorePersistedBranch: (input) =>
     runGuarded("hwaRestorePersistedBranch", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      checkAifConfig(input.projectRoot, input.trustedAifDirs);
       restorePersistedBranch(input);
       return null;
     }),
@@ -448,6 +478,7 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaEnsureTaskWorktree: (input) =>
     runGuarded("hwaEnsureTaskWorktree", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      checkAifConfig(input.projectRoot, input.trustedAifDirs);
       const res = ensureTaskWorktree(input);
       return {
         action: res.action,
@@ -466,13 +497,7 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaGetProjectConfig: (input) =>
     runGuarded("hwaGetProjectConfig", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
-      if (keepsAifLink(input.projectRoot, input.trustedAifDirs)) {
-        const target = resolveTrustedAifDir(realpathSync(input.projectRoot), input.trustedAifDirs);
-        if (!target) {
-          throw new Error("The .ai-factory link does not lead inside a shared folder from the trustedAifDirs setting");
-        }
-        assertTrustedConfigNotLinked(target);
-      }
+      checkAifConfig(input.projectRoot, input.trustedAifDirs);
       const cfg = getProjectConfig(input.projectRoot);
       // AI Factory 2.22+ allows `workflow.plan_id_format: sequential`, which AI Factory itself
       // force-disables in Handoff mode (HANDOFF_BRANCH_PREPARED=1) in favor of `slug`.

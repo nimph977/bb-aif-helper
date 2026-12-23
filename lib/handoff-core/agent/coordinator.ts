@@ -57,6 +57,7 @@ import {
   projectUsesSharedBranchIsolation,
 } from "./gitBranch.js";
 import { flushActivityQueue } from "./hooks.js";
+import { getProjectConfigRefusal } from "../seam/host-config.js";
 import {
   notifyTaskBroadcast,
   notifyProjectBroadcast,
@@ -647,6 +648,8 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       );
       return false;
     }
+    const configRefusal = await getProjectConfigRefusal(executionRoot);
+    if (configRefusal) throw new StageManualBlockError(configRefusal);
     await runStageWithTimeout(stage.runner, task.id, executionRoot, stage.label);
     assertTaskAttemptCurrent(task.id);
     const currentTaskAfterRun = findTaskById(task.id);

@@ -205,6 +205,7 @@ export const hwaHostContract = defineRpcContract({
       .object({
         projectRoot: pathSchema,
         gitOverride: hwaGitOverrideSchema.optional(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.boolean()),
@@ -215,6 +216,7 @@ export const hwaHostContract = defineRpcContract({
       .object({
         projectRoot: pathSchema,
         gitOverride: hwaGitOverrideSchema.optional(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.boolean()),
@@ -259,6 +261,7 @@ export const hwaHostContract = defineRpcContract({
         explicitBranchName: z.string().nullable().optional(),
         switchOnly: z.boolean().optional(),
         gitOverride: hwaGitOverrideSchema.optional(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(hwaEnsureFeatureBranchResultSchema),
@@ -270,6 +273,7 @@ export const hwaHostContract = defineRpcContract({
         projectRoot: pathSchema,
         taskId: z.string(),
         persistedBranchName: z.string(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.null()),
@@ -284,6 +288,7 @@ export const hwaHostContract = defineRpcContract({
         explicitBranchName: z.string().nullable().optional(),
         explicitWorktreePath: z.string().nullable().optional(),
         gitOverride: hwaGitOverrideSchema.optional(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(hwaEnsureTaskWorktreeResultSchema),

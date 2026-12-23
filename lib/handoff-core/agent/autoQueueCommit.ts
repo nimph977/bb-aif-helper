@@ -13,6 +13,7 @@ import {
 import { executeSubagentQuery } from "./subagentQuery.js";
 import { StageManualBlockError } from "./stageErrorHandler.js";
 import { notifyTaskBroadcast } from "./notifier.js";
+import { getProjectConfigRefusal } from "../seam/host-config.js";
 import { resolveGitOverride } from "../seam/settings-overlay.js";
 
 const log = logger("auto-queue-commit");
@@ -130,6 +131,11 @@ export async function ensureAutoQueueTaskCommit(input: {
   ) {
     return { status: task.autoQueueCommitStatus, commitSha: null };
   }
+
+  // Without the config the git settings are unknown: it may forbid commits, so do not guess.
+  const configRefusal = await getProjectConfigRefusal(input.projectRoot);
+  throwIfAborted();
+  if (configRefusal) throw new StageManualBlockError(configRefusal);
 
   const gitOverride = await resolveGitOverride({
     taskId: task.id,

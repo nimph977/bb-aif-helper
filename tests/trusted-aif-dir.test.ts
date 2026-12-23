@@ -9,7 +9,8 @@ import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/tes
 import { experimental_createHostEntryHarness } from '@get-bb/plugin-sdk/testing/host';
 import hostEntry from '../src/host.ts';
 import plugin from '../src/server.ts';
-import { parseTrustedAifDirs } from '../src/project/trusted-aif-setting.ts';
+import { hostContract } from '../src/contract.ts';
+import { parseTrustedAifDirs, withTrustedAifDirs } from '../src/project/trusted-aif-setting.ts';
 import type { Snapshot } from '../src/model.ts';
 import { skills, snapshot, threadRuntime } from './fixtures.ts';
 
@@ -74,6 +75,30 @@ function setup(t: test.TestContext, options: { gitignore?: boolean } = {}) {
 }
 type Env = ReturnType<typeof setup>;
 
+const REFUSED = /не разрешена.*config\.yaml по ней не прочитан.*trustedAifDirs/;
+const gitState = (root: string) => [['branch', '--list'], ['worktree', 'list'], ['rev-parse', 'HEAD'], ['status', '--porcelain']].map(args => git(root, ...args).toString());
+
+/** Handoff's git preparation refuses before any git action; the coordinator's two questions get the careful answer. */
+async function assertGitRefused(env: Env, trustedAifDirs?: string[], message = REFUSED) {
+  const base = { projectRoot: env.root, ...(trustedAifDirs && { trustedAifDirs }) };
+  const before = gitState(env.root);
+  for (const [method, input] of [
+    ['hwaGetProjectConfig', {}],
+    ['hwaEnsureFeatureBranch', { taskId: 'task-1', title: 'Feature' }],
+    ['hwaEnsureTaskWorktree', { taskId: 'task-1', title: 'Feature', explicitWorktreePath: path.join(env.outer, 'task-worktree') }],
+    ['hwaRestorePersistedBranch', { taskId: 'task-1', persistedBranchName: 'main' }],
+  ] as const) {
+    const result = await env.call(method, { ...base, ...input });
+    assert.equal(result.ok, false, method);
+    assert.match(result.error.message, message, method);
+    assert.ok(result.error.message.length <= 220, method);
+  }
+  assert.deepEqual(await env.call('hwaProjectUsesSharedBranchIsolation', base), { ok: true, value: true });
+  assert.deepEqual(await env.call('hwaProjectSupportsTaskWorktrees', base), { ok: true, value: false });
+  assert.deepEqual(gitState(env.root), before);
+  assert.equal(fs.existsSync(path.join(env.outer, 'task-worktree')), false);
+}
+
 /** Every read refuses and the plan write leaves all external folders untouched. */
 async function assertRefused(env: Env, trustedAifDirs?: string[]) {
   const external = () => ['shared', 'shared-other'].map(name => tree(path.join(env.outer, name)));
@@ -85,11 +110,15 @@ async function assertRefused(env: Env, trustedAifDirs?: string[]) {
   await assert.rejects(env.call('readAifConfig', { root: env.root, ...(trustedAifDirs && { trustedAifDirs }) }), /символической ссылкой/);
   assert.deepEqual(await env.read(PLAN, trustedAifDirs), { ok: true, value: null });
   assert.deepEqual(await env.exists(PLAN, trustedAifDirs), { ok: true, value: false });
-  const canonical = await env.call('hwaGetCanonicalPlanPath', { projectRoot: env.root, isFix: false, planPath: PLAN, ...(trustedAifDirs && { trustedAifDirs }) });
-  assert.equal(canonical.ok, false);
+  for (const planPath of [PLAN, 'docs/plan.md']) {
+    const canonical = await env.call('hwaGetCanonicalPlanPath', { projectRoot: env.root, isFix: false, planPath, ...(trustedAifDirs && { trustedAifDirs }) });
+    assert.equal(canonical.ok, false);
+    assert.match(canonical.error.message, REFUSED);
+  }
   const written = await env.writePlan(PLAN, trustedAifDirs);
   assert.equal(written.ok, false);
-  assert.match(written.error.message, /must not traverse symbolic links/);
+  assert.match(written.error.message, REFUSED);
+  await assertGitRefused(env, trustedAifDirs);
   assert.deepEqual(external(), before);
 }
 
@@ -158,7 +187,7 @@ test('without a trusted link a plan path with a backslash is written where it is
   assert.deepEqual(await env.read(planPath), { ok: true, value: 'WRITTEN\n' });
 });
 
-test('without permission a linked .ai-factory is refused as before', async t => {
+test('without permission a linked .ai-factory is refused', async t => {
   const env = setup(t);
   await assertRefused(env);
   await assertRefused(env, []);
@@ -244,8 +273,9 @@ test('retargeting the link outside the shared folder revokes access', async t =>
   fs.rmSync(env.link);
   linkDir(env.foreign, env.link);
   await assertRefused(env, env.grant);
-  const config = await env.call('hwaGetProjectConfig', { projectRoot: env.root, trustedAifDirs: env.grant });
-  assert.equal(config.ok, false);
+  fs.rmSync(env.link);
+  linkDir(path.join(env.outer, 'absent'), env.link);
+  await assertGitRefused(env, env.grant);
 });
 
 for (const [step, moment] of [['mkdirSync', 'before the temporary file'], ['writeFileSync', 'before the rename']] as const) {
@@ -277,6 +307,85 @@ for (const [step, moment] of [['mkdirSync', 'before the temporary file'], ['writ
     assert.equal(fs.readFileSync(path.join(env.neighbour, 'plans', 'demo.md'), 'utf8'), 'WRITTEN\n');
   });
 }
+
+test('git preparation follows the config of an allowed, a regular and a missing .ai-factory', async t => {
+  const env = setup(t);
+  const config = (prefix: string) => `git:\n  enabled: true\n  base_branch: main\n  create_branches: true\n  branch_prefix: ${prefix}\n`;
+  const prepare = async (taskId: string, trustedAifDirs?: string[]) => {
+    const base = { projectRoot: env.root, ...(trustedAifDirs && { trustedAifDirs }) };
+    assert.deepEqual(await env.call('hwaProjectUsesSharedBranchIsolation', base), { ok: true, value: true });
+    assert.deepEqual(await env.call('hwaProjectSupportsTaskWorktrees', base), { ok: true, value: true });
+    const result = await env.call('hwaEnsureFeatureBranch', { ...base, taskId, title: 'Feature' });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.value.action, 'created');
+    git(env.root, 'switch', '-q', 'main');
+    const restored = await env.call('hwaRestorePersistedBranch', { ...base, taskId, persistedBranchName: result.value.branchName });
+    assert.deepEqual(restored, { ok: true, value: null });
+    git(env.root, 'switch', '-q', 'main');
+    const prefix = (await env.call('hwaGetProjectConfig', base)).value.git.branch_prefix;
+    assert.ok(result.value.branchName.startsWith(prefix));
+    return prefix;
+  };
+  fs.writeFileSync(path.join(env.target, 'config.yaml'), config('external/'));
+  assert.equal(await prepare('task-linked', env.grant), 'external/');
+  fs.rmSync(env.link);
+  const defaults = await prepare('task-missing');
+  fs.mkdirSync(env.link);
+  fs.writeFileSync(path.join(env.link, 'config.yaml'), config('own/'));
+  assert.equal(await prepare('task-regular'), 'own/');
+  assert.notEqual(defaults, 'own/');
+});
+
+test('a link moved to a neighbour brings that project\'s config, even when both files have the same time', async t => {
+  const env = setup(t);
+  const time = new Date('2026-01-01T00:00:00Z');
+  const config = (dir: string, prefix: string) => {
+    fs.writeFileSync(path.join(dir, 'config.yaml'), `paths:\n  plan: .ai-factory/${prefix}.md\ngit:\n  enabled: ${prefix === 'A'}\n`);
+    fs.utimesSync(path.join(dir, 'config.yaml'), time, time);
+  };
+  config(env.target, 'A');
+  config(env.neighbour, 'B');
+  const base = { projectRoot: env.root, trustedAifDirs: env.grant };
+  const enabled = async () => (await env.call('hwaGetProjectConfig', base)).value.git.enabled;
+  assert.equal(await enabled(), true);
+  fs.rmSync(env.link);
+  linkDir(env.neighbour, env.link);
+  assert.equal((await env.writePlan('.ai-factory/A.md', env.grant)).ok, false);
+  assert.equal((await env.writePlan('.ai-factory/B.md', env.grant)).ok, true);
+  assert.equal(await enabled(), false);
+  assert.equal(fs.existsSync(path.join(env.neighbour, 'A.md')), false);
+  // The same when the link gives way to an ordinary folder.
+  fs.rmSync(env.link);
+  fs.mkdirSync(env.link);
+  config(env.link, 'A');
+  assert.equal(await enabled(), true);
+});
+
+test('a link to a folder inside the checkout needs permission too', async t => {
+  const env = setup(t);
+  const inner = path.join(env.root, 'docs', 'aif');
+  fs.cpSync(env.target, inner, { recursive: true });
+  fs.rmSync(env.link);
+  linkDir(inner, env.link);
+  await assertRefused(env);
+  for (const target of [path.join(env.root, PLAN), '.ai-factory', 'docs/../.ai-factory/plans/demo.md']) {
+    assert.deepEqual(await env.read(target), { ok: true, value: null }, target);
+    assert.deepEqual(await env.exists(target), { ok: true, value: false }, target);
+  }
+  // The folder itself is an ordinary part of the checkout, and so are other links that stay inside it.
+  linkDir(inner, path.join(env.root, 'other'));
+  for (const target of ['docs/aif/plans/demo.md', 'other/plans/demo.md']) assert.deepEqual(await env.read(target), { ok: true, value: PLAN_TEXT }, target);
+  assert.deepEqual(await env.read(PLAN, [path.dirname(inner)]), { ok: true, value: PLAN_TEXT });
+});
+
+test('every host method that accepts the shared folders receives them from the server', () => {
+  const sent: string[] = [];
+  const client = withTrustedAifDirs({ call: (method: any, input: any) => { if (input.trustedAifDirs) sent.push(method); } }, () => ['/a']);
+  const accepting = Object.entries(hostContract).filter(([, method]) => 'trustedAifDirs' in ((method.input as any).shape ?? {})).map(([name]) => name);
+  for (const name of Object.keys(hostContract)) client.call(name, {});
+  assert.ok(accepting.length > 10);
+  assert.deepEqual(accepting.filter(name => !sent.includes(name)), []);
+});
 
 test('a link inside the shared folder that leads outside is refused', async t => {
   const env = setup(t);
@@ -316,9 +425,7 @@ test('links inside the project folder stay forbidden, dangling ones included', a
   if (tryLinkFile(path.join(env.foreign, 'config.yaml'), path.join(env.target, 'config-link'))) {
     fs.renameSync(path.join(env.target, 'config-link'), path.join(env.target, 'config.yaml'));
     await assert.rejects(env.call('readAifConfig', { root: env.root, trustedAifDirs: env.grant }), /config\.yaml является символической ссылкой/);
-    const config = await env.call('hwaGetProjectConfig', { projectRoot: env.root, trustedAifDirs: env.grant });
-    assert.equal(config.ok, false);
-    assert.match(config.error.message, /config\.yaml .* must not be a symbolic link/);
+    await assertGitRefused(env, env.grant, /config\.yaml .* сам является ссылкой/);
     fs.unlinkSync(path.join(env.target, 'plans'));
     fs.mkdirSync(path.join(env.target, 'plans'));
     assert.equal((await env.writePlan(PLAN, env.grant)).ok, false);

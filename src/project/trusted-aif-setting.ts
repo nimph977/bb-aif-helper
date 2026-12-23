@@ -24,9 +24,10 @@ export function parseTrustedAifDirs(raw: string): { dirs: string[]; error: strin
   return { dirs: lines.map(line => line.dir), error: null };
 }
 
-// Host methods that touch `.ai-factory`; the rest have strict inputs and never receive the folders.
+// Host methods that touch `.ai-factory` or read its config; the rest have strict inputs and never receive the folders.
 const METHODS = new Set<PropertyKey>(['collect', 'delegation', 'setDelegation', 'readAifConfig', 'writeAifConfig', 'watch',
-  'hwaGetProjectConfig', 'hwaGetCanonicalPlanPath', 'hwaSyncPlanText', 'hwaFileExists', 'hwaReadTextFile']);
+  'hwaGetProjectConfig', 'hwaGetCanonicalPlanPath', 'hwaSyncPlanText', 'hwaFileExists', 'hwaReadTextFile',
+  'hwaProjectUsesSharedBranchIsolation', 'hwaProjectSupportsTaskWorktrees', 'hwaEnsureFeatureBranch', 'hwaRestorePersistedBranch', 'hwaEnsureTaskWorktree']);
 
 /** Adds the owner's current shared folders to every host call that needs them, including calls made by handoff-core. */
 export function withTrustedAifDirs<T extends { call: (...args: any[]) => unknown }>(client: T, current: () => string[]): T {

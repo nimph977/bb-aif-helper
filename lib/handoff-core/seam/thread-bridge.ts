@@ -39,7 +39,7 @@ import {
   type ThreadIntakeRecord,
 } from "./call-journal.js";
 import { isThreadSettledStatus, readSdkErrorDetails } from "./child-archiver.js";
-import { getProjectConfig } from "./host-config.js";
+import { getProjectConfig, getProjectConfigRefusal, isProjectConfigRefused } from "./host-config.js";
 import { readFileSync as hostReadFileSync } from "./host-fs.js";
 import {
   isAbsolute as hostIsAbsolute,
@@ -2266,8 +2266,10 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     route: string;
     seq: number;
     reason: string;
+    /** The intake that is already stored for this request, if any: one request has one row. */
+    intakeId?: string;
   }): void => {
-    const intakeId = `intake_${randomUUID()}`;
+    const intakeId = input.intakeId ?? `intake_${randomUUID()}`;
     upsertThreadIntake(sqlite, {
       id: intakeId,
       parentThreadId: input.threadId,
@@ -2546,10 +2548,29 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return wakeReason;
     };
 
-    const wakeReason =
-      deps.serializeCheckoutMutation && input.row.host_id && input.row.root_path
-        ? await deps.serializeCheckoutMutation(input.row.host_id, input.row.root_path, runCreate)
-        : await runCreate();
+    let wakeReason: string | null;
+    try {
+      wakeReason =
+        deps.serializeCheckoutMutation && input.row.host_id && input.row.root_path
+          ? await deps.serializeCheckoutMutation(input.row.host_id, input.row.root_path, runCreate)
+          : await runCreate();
+    } catch (err) {
+      // `createTask` reads the config before it writes anything. The callers of these two routes drop
+      // errors, so without a record Handoff would stay armed and silent. The adopt route records its own.
+      if (input.route === "adopt" || !isProjectConfigRefused(err)) throw err;
+      if (!isBridgeStoppedOrSuperseded()) {
+        recordIntakeError({
+          threadId: input.row.parent_thread_id,
+          activation: input.row.activation,
+          rootRequestId: input.rootRequestId,
+          route: input.route,
+          seq: input.seq,
+          reason: err.message,
+          intakeId: input.intakeId,
+        });
+      }
+      return;
+    }
     if (wakeReason) {
       await deps.wake?.(wakeReason);
     }
@@ -3021,6 +3042,10 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
               row = getBridgeStateRow(sqlite, threadId)!;
               continue;
             }
+
+            // Otherwise a plan behind a link that is not allowed looks like a missing file.
+            const configRefusal = await getProjectConfigRefusal(row.root_path);
+            if (configRefusal) throw new Error(configRefusal);
 
             let planContent: string;
             try {
