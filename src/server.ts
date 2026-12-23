@@ -2601,7 +2601,7 @@ export default async function plugin(bb: BbPluginApi) {
   const HANDOFF_CYCLE_DEFAULT_KEYS = [
     'planMode', 'autoMode', 'explore', 'grilling', 'runPlanImprove', 'runPostVerify',
     'skipReview', 'reviewStrategy', 'runSecurityAudit', 'maxReviewIterations',
-    'verifyMaxFixAttempts', 'fixEscalateAfter', 'autoReworkDelayMinutes', 'autoReworkMaxRounds',
+    'verifyStrategy', 'verifyMaxFixAttempts', 'fixEscalateAfter', 'autoReworkDelayMinutes', 'autoReworkMaxRounds',
     'useSubagents', 'planTests', 'planDocs', 'git', 'baseBranch', 'branchPrefix',
     'createBranches', 'commitMode',
   ] as const;
@@ -4158,6 +4158,10 @@ export default async function plugin(bb: BbPluginApi) {
     resolveVerifyMaxFixAttempts: async (taskId) => {
       const effective = await resolveRuntimeTaskEffectiveSettings(taskId);
       return effective.verifyMaxFixAttempts;
+    },
+    resolveVerifyStrategy: async (taskId) => {
+      const effective = await resolveRuntimeTaskEffectiveSettings(taskId);
+      return effective.verifyStrategy;
     },
     resolveReviewSettings: async (taskId) => {
       const effective = await resolveRuntimeTaskEffectiveSettings(taskId);

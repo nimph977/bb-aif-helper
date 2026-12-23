@@ -2064,7 +2064,7 @@ const HANDOFF_CYCLE_KEYS = [
   'planMode', 'autoMode',
   'runPlanImprove', 'runPostVerify', 'skipReview',
   'reviewStrategy', 'runSecurityAudit',
-  'maxReviewIterations', 'verifyMaxFixAttempts', 'fixEscalateAfter',
+  'maxReviewIterations', 'verifyStrategy', 'verifyMaxFixAttempts', 'fixEscalateAfter',
   'autoReworkDelayMinutes', 'autoReworkMaxRounds',
   'useSubagents', 'planTests', 'planDocs',
   ...GIT_SETTING_KEYS,
@@ -2110,6 +2110,12 @@ const HANDOFF_SETTING_GUIDES: Record<string, SettingGuideContent> = {
     summary: 'Просит планировщика включить шаг обновления README и документации проекта.',
     whenToEnable: 'Для публичных инструментов, новых команд, настроек и изменений интерфейса для пользователей.',
     whenToSkip: 'Для внутренних рефакторингов и мелких багфиксов, где документация не меняется.',
+  },
+  verifyStrategy: {
+    summary: 'Определяет, что проверяет Verify на повторных проверках после исправлений.',
+    whenToEnable: '«Две полные → остаток» — когда каждая новая полная проверка находит что-то новое и Verify не сходится: с 3-й проверки проверяются только незакрытые замечания последней полной проверки.',
+    whenToSkip: '«Всегда полная» — для критичных задач: новые находки после 2-й проверки в режиме остатка попадают в отчёт, но не останавливают задачу.',
+    note: 'Пауза, повтор и возврат кодеру из Verify не сбрасывают счёт проверок и список замечаний. Их сбрасывает успешный Verify или новое планирование.',
   },
   verifyMaxFixAttempts: {
     summary: 'Общий потолок попыток автоисправления на этапе Verify (проверки соответствия плану). При 0 задача при ошибке сразу встаёт на паузу.',
@@ -2684,6 +2690,24 @@ function HandoffSettingsForm({
         >
           <div className="flex min-w-0 flex-col divide-y divide-border">
             {modelRow('coder', undefined, { emptyLabel: 'Агент этого чата', clearable: true })}
+            <SettingGuideRow
+              label="Повторные проверки Verify"
+              guide={HANDOFF_SETTING_GUIDES.verifyStrategy}
+              stacked
+            >
+              <SegmentedControl
+                compact
+                ariaLabel="Повторные проверки Verify"
+                className="flex flex-wrap"
+                disabled={cycleDisabled}
+                value={s.verifyStrategy}
+                options={[
+                  { value: 'full', label: 'Всегда полная' },
+                  { value: 'closure_after_second', label: 'Две полные → остаток' },
+                ]}
+                onChange={v => change('verifyStrategy', v)}
+              />
+            </SettingGuideRow>
             {stepperRow('verifyMaxFixAttempts', 'Повторы исправлений Verify', 0, 10)}
             {stepperRow('fixEscalateAfter', 'Попыток L1 до L2', 0, 10)}
             <div className="flex flex-col gap-2 py-2">
@@ -3521,6 +3545,9 @@ function summarizeHandoffCycleDefaults(profile: HandoffProfile): string[] {
   }
   if (profile.runSecurityAudit !== undefined) items.push(`Аудит безопасности: ${profile.runSecurityAudit ? 'вкл' : 'выкл'}`);
   if (profile.maxReviewIterations !== undefined) items.push(`Ревью до ${profile.maxReviewIterations}`);
+  if (profile.verifyStrategy !== undefined) {
+    items.push(`Проверки Verify: ${profile.verifyStrategy === 'full' ? 'всегда полная' : 'две полные → остаток'}`);
+  }
   if (profile.verifyMaxFixAttempts !== undefined) items.push(`Verify-фиксы до ${profile.verifyMaxFixAttempts}`);
   if (profile.fixEscalateAfter !== undefined) items.push(`L1→L2 после ${profile.fixEscalateAfter}`);
   if (profile.autoReworkDelayMinutes !== undefined) {

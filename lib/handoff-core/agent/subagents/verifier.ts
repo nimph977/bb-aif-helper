@@ -6,6 +6,7 @@ import { logActivity } from "../hooks.js";
 import { StageManualBlockError } from "../stageErrorHandler.js";
 import { executeSubagentQuery } from "../subagentQuery.js";
 import { resolveVerifyMaxFixAttemptsOverride } from "../../seam/settings-overlay.js";
+import { clearVerifyClosure, openVerifyClosure } from "../../seam/verify-closure.js";
 
 const log = logger("verifier");
 
@@ -14,6 +15,7 @@ interface VerifyGateResult {
   blocking?: boolean;
   blockers?: unknown[];
   suggestedCommand?: string;
+  closure?: unknown;
 }
 
 function extractVerifyGateResult(
@@ -56,6 +58,7 @@ function extractVerifyGateResult(
         typeof suggested.command === "string"
           ? suggested.command
           : undefined,
+      closure: record.closure,
     };
   } catch {
     return null;
@@ -121,6 +124,8 @@ ${scopeConstraint}
 Task title: ${task.title}
 Task description: ${task.description}`;
 
+  const closure = remediationEnabled ? await openVerifyClosure(taskId) : null;
+
   const workflowSpec = createRuntimeWorkflowSpec({
     workflowKind: "verifier",
     prompt,
@@ -134,15 +139,19 @@ Task description: ${task.description}`;
 
   for (let fixAttempts = 0; ; fixAttempts++) {
     let resultText: string;
+    const checkPrompt = closure?.promptFor(prompt) ?? prompt;
     try {
       ({ resultText } = await executeSubagentQuery({
         taskId,
         projectRoot,
         agentName: "aif-verify",
-        prompt,
+        prompt: checkPrompt,
         profileMode: "review",
         maxBudgetUsd: sidecarBudget,
-        workflowSpec,
+        workflowSpec: {
+          ...workflowSpec,
+          promptInput: { ...workflowSpec.promptInput, prompt: checkPrompt },
+        },
         workflowKind: "verifier",
         fallbackSlashCommand: verifySlashCommand,
       }));
@@ -162,7 +171,7 @@ Task description: ${task.description}`;
       await assertCurrentBranch(projectRoot, expectedBranch);
     }
 
-    const gate = extractVerifyGateResult(resultText, remediationEnabled);
+    let gate = extractVerifyGateResult(resultText, remediationEnabled);
     log.debug(
       { taskId, fixAttempts, remediationEnabled, gateStatus: gate?.status ?? null },
       "Verification report saved to task",
@@ -172,6 +181,11 @@ Task description: ${task.description}`;
       throw new StageManualBlockError(
         "Verify stage did not return a valid final aif-gate-result. Review the Verification section before retrying.",
       );
+    }
+    if (closure) {
+      const outcome = closure.settle(gate);
+      gate = outcome.gate;
+      if (outcome.summary) saveReport(taskId, "Verification closure", outcome.summary);
     }
     if (gate.status !== "fail" && gate.blocking !== true) break;
 
@@ -257,5 +271,6 @@ ${JSON.stringify({ blockers: gate.blockers ?? [] })}`;
     }
   }
 
+  clearVerifyClosure(taskId);
   logActivity(taskId, "Agent", "verify stage complete (aif-verify)");
 }

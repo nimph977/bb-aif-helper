@@ -1237,6 +1237,9 @@ test('Handoff settings Checks section edits reviewStrategy and runSecurityAudit 
     assert.equal(escalateGuideBtn.getAttribute('aria-expanded'), 'false');
     fireEvent.click(escalateGuideBtn);
     assert.equal(escalateGuideBtn.getAttribute('aria-expanded'), 'true');
+    const verifyGroup = within(cycle.getByRole('group', { name: 'Повторные проверки Verify' }));
+    assert.equal(verifyGroup.getByRole('button', { name: 'Всегда полная' }).getAttribute('aria-pressed'), 'true');
+    fireEvent.click(verifyGroup.getByRole('button', { name: 'Две полные → остаток' }));
     assert.ok(cycle.getByText(/Показывает, после какой попытки внутри общего лимита/));
 
     fireEvent.click(await cycle.findByRole('button', { name: /^Проверки/ }));
@@ -1263,6 +1266,7 @@ test('Handoff settings Checks section edits reviewStrategy and runSecurityAudit 
     assert.deepEqual(settingsCalls[0].patch, {
       reviewStrategy: 'search_then_close',
       runSecurityAudit: false,
+      verifyStrategy: 'closure_after_second',
     });
     assertAllRpcCallsClean(slot);
   } finally {

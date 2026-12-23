@@ -60,6 +60,7 @@ import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
 import { setHandoffRuntimeSettingsResolver } from "../lib/handoff-core/seam/settings-overlay.ts";
 import { setBbRuntimeAdapterDeps } from "../lib/handoff-core/seam/runtime-bootstrap.ts";
 import { unbindDb } from "../lib/handoff-core/shared/db.ts";
+import { resolveTaskAction } from "../lib/handoff-core/shared/stateMachine.ts";
 
 const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
 
@@ -1084,6 +1085,362 @@ test("runVerifier honors per-task verifyMaxFixAttempts override from Handoff UI 
   assert.equal(spawnedCalls.length, 1, "must not spawn /aif-fix when verifyMaxFixAttempts=0");
   assert.ok(spawnedCalls[0]!.promptText.startsWith("/aif-verify"));
 });
+
+// ---------------------------------------------------------------------------
+// verifyStrategy: closure_after_second
+// ---------------------------------------------------------------------------
+
+function verifyReport(text: string, gate: Record<string, unknown>): MockReply {
+  return { type: "ok", text: `${text}${gateResult(gate)}` };
+}
+
+function verifyFail(blockers: unknown[], extra: Record<string, unknown> = {}): MockReply {
+  return verifyReport("Verification failed", {
+    status: "fail",
+    blocking: true,
+    blockers,
+    suggested_next: { command: "/aif-fix", reason: "fix" },
+    ...extra,
+  });
+}
+
+const FIXED: MockReply = { type: "ok", text: "Fixed" };
+
+function blocker(id: string, summary: string) {
+  return { id, severity: "error", file: "src/export.ts", summary };
+}
+
+/** Real pause and retry: the coordinator blocks the task, the owner's transition resumes it. */
+async function setupClosureTask(
+  t: test.TestContext,
+  replies: MockReply[],
+  maxFixAttempts = 1,
+  strategy: "full" | "closure_after_second" | "unset" = "closure_after_second",
+) {
+  const env = setupStageEnv(t, replies);
+  t.after(() => setHandoffRuntimeSettingsResolver(null));
+  setHandoffRuntimeSettingsResolver({
+    resolveVerifyMaxFixAttempts: () => maxFixAttempts,
+    ...(strategy !== "unset" ? { resolveVerifyStrategy: () => strategy } : {}),
+  });
+  const task = await createTask({
+    projectId: env.project.id,
+    title: "Closure",
+    description: "D",
+    autoMode: true,
+    skipReview: true,
+    runPostVerify: true,
+    useSubagents: false,
+  });
+  assert.ok(task);
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "verify", { plan: "# Plan\n- [x] Export endpoint" });
+  const retry = () => {
+    const blocked = findTaskById(task.id)!;
+    assert.equal(blocked.status, "blocked_external");
+    const resolved = resolveTaskAction(
+      { ...blocked, assignees: [] },
+      "retry_from_blocked",
+      { participantId: null, actorKind: "anonymous" } as never,
+    );
+    assert.ok(resolved.ok, JSON.stringify(resolved));
+    const { status, ...patch } = resolved.patch;
+    updateTaskStatus(task.id, status, patch as never);
+    assert.equal(findTaskById(task.id)?.status, "verify");
+  };
+  return { ...env, task, retry, prompts: () => env.spawnedCalls.map((c) => c.promptText) };
+}
+
+const CLOSURE_MARK = "CLOSURE-ONLY VERIFICATION";
+
+test("closure_after_second: checks 1-2 are full, check 3 and later fixes get only what check 2 left open, across pause and retry_from_blocked", async (t) => {
+  const first = blocker("task-1", "FIRST-CHECK finding");
+  const alpha = blocker("task-2", "ALPHA finding");
+  const beta = blocker("task-3", "BETA finding");
+  const { task, retry, prompts } = await setupClosureTask(t, [
+    verifyFail([first]), // check 1
+    FIXED,
+    verifyFail([alpha, beta]), // check 2 -> fix limit -> pause
+    verifyFail([beta, blocker("new", "BRAND-NEW finding")], {
+      closure: [
+        { id: "V1", status: "closed", evidence: "src/export.ts:10" },
+        { id: "V2", status: "open", evidence: "test fails" },
+      ],
+    }), // check 3
+    FIXED,
+    verifyFail([beta], { closure: [{ id: "V2", status: "open", evidence: "still fails" }] }), // check 4 -> pause
+    verifyReport("Closed", {
+      status: "pass",
+      blocking: false,
+      blockers: [],
+      closure: [{ id: "V2", status: "closed", evidence: "npm test: 10 passed" }],
+    }), // check 5
+  ]);
+
+  await pollAndProcess();
+  assert.equal(prompts().length, 3);
+  assert.ok(!prompts()[0]!.includes(CLOSURE_MARK));
+  assert.ok(!prompts()[2]!.includes(CLOSURE_MARK), "check 2 must stay a full verification");
+
+  retry();
+  await pollAndProcess();
+  const afterPause = prompts();
+  assert.equal(afterPause.length, 6);
+
+  const third = afterPause[3]!;
+  assert.ok(third.startsWith("/aif-verify"));
+  assert.ok(third.includes(`${CLOSURE_MARK} (check 3)`));
+  assert.ok(third.includes("ALPHA finding") && third.includes("BETA finding"));
+  assert.ok(!third.includes("FIRST-CHECK"), "findings of check 1 are not carried over");
+
+  const fix = afterPause[4]!;
+  assert.ok(fix.startsWith("/aif-fix"));
+  assert.ok(fix.includes("BETA finding"));
+  assert.ok(!fix.includes("ALPHA finding"), "the fixer must not get a closed finding");
+  assert.ok(!fix.includes("BRAND-NEW"), "a new finding of a closure check is not a blocker");
+
+  const fourth = afterPause[5]!;
+  assert.ok(fourth.includes(`${CLOSURE_MARK} (check 4)`));
+  assert.ok(fourth.includes("BETA finding") && !fourth.includes("ALPHA finding"));
+
+  retry();
+  await pollAndProcess();
+  assert.equal(prompts().length, 7);
+  assert.ok(prompts()[6]!.includes(`${CLOSURE_MARK} (check 5)`));
+  const done = findTaskById(task.id)!;
+  assert.equal(done.status, "done");
+  assert.ok(done.reviewComments?.includes("BRAND-NEW finding"), "a new finding stays in the report");
+  assert.ok(done.reviewComments?.includes("- V1: closed\n- V2: open"));
+});
+
+test("closure_after_second survives a return to the coder and starts over after re-planning", async (t) => {
+  const { task, project, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA finding")]),
+      verifyFail([blocker("a", "ALPHA finding")]),
+      verifyFail([], { closure: [] }),
+      verifyFail([blocker("b", "BETA finding")]),
+    ],
+    0,
+  );
+  assert.ok(project);
+  const verify = () => assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+
+  await verify();
+  updateTaskStatus(task.id, "implementing", { reworkRequested: true });
+  updateTaskStatus(task.id, "verify", {});
+  await verify();
+  updateTaskStatus(task.id, "implementing", { reworkRequested: true });
+  updateTaskStatus(task.id, "verify", {});
+  await verify();
+  assert.ok(!prompts()[1]!.includes(CLOSURE_MARK));
+  assert.ok(prompts()[2]!.includes(`${CLOSURE_MARK} (check 3)`));
+
+  updateTaskStatus(task.id, "planning", {});
+  updateTaskStatus(task.id, "verify", {});
+  await verify();
+  assert.ok(!prompts()[3]!.includes(CLOSURE_MARK), "a new plan gets full verifications again");
+});
+
+test("closure_after_second never passes on an unanswered, contradictory or unproven item", async (t) => {
+  const listed = [blocker("a", "ALPHA"), blocker("b", "BETA"), blocker("c", "GAMMA"), blocker("d", "DELTA")];
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail(listed),
+      verifyFail(listed),
+      verifyReport("Looks fine", {
+        status: "pass",
+        blocking: false,
+        blockers: [],
+        closure: [
+          { id: "V1", status: "closed", evidence: "src/a.ts:1" },
+          { id: "V2", status: "closed", evidence: " " },
+          { id: "V3", status: "closed", evidence: "src/c.ts:1" },
+          { id: "V3", status: "open", evidence: "test fails" },
+          { id: "V9", status: "closed", evidence: "unknown id" },
+        ],
+      }),
+      { type: "ok", text: "No gate at all" },
+      verifyReport("Looks fine", { status: "pass", blocking: false }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 5; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  for (const prompt of prompts().slice(3)) {
+    assert.ok(prompt.includes(`${CLOSURE_MARK} (check 4)`), "a check without a gate is not counted");
+    assert.ok(!prompt.includes("ALPHA"));
+    for (const open of ["BETA", "GAMMA", "DELTA"]) assert.ok(prompt.includes(open), open);
+  }
+});
+
+test("closure_after_second: blockers win over a contradicting closure answer", async (t) => {
+  const closure = [
+    { id: "V1", status: "closed", evidence: "tried, the test still fails" },
+    { id: "V2", status: "closed", evidence: "src/b.ts:1" },
+  ];
+  const listed = [blocker("task-1", "ALPHA"), blocker("task-2", "BETA")];
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail(listed),
+      verifyFail(listed),
+      verifyFail([], { closure }),
+      verifyFail(["something is broken"], { closure }),
+      verifyFail([blocker("V1", "ALPHA")], { closure }),
+      verifyFail([blocker("task-1", "ALPHA")], { closure: closure.slice(0, 1) }),
+      verifyFail([blocker("new", "NEW finding")], { closure }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 6; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  for (const prompt of prompts().slice(2, 5)) assert.ok(prompt.includes("ALPHA") && prompt.includes("BETA"));
+  assert.ok(prompts()[5]!.includes("ALPHA") && !prompts()[5]!.includes("BETA"));
+  await runVerifier(task.id, projectRoot);
+  assert.ok(prompts()[6]!.includes("ALPHA"), "only a genuinely new finding does not block");
+});
+
+test("closure_after_second fixes the open items after a pass that did not answer them", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA")]),
+      FIXED,
+      verifyFail([blocker("a", "ALPHA")]),
+      FIXED,
+      { type: "ok", text: PASSING_VERIFY },
+      FIXED,
+      verifyReport("Closed", {
+        status: "pass",
+        blocking: false,
+        closure: [{ id: "V1", status: "closed", evidence: "src/a.ts:1" }],
+      }),
+    ],
+    5,
+  );
+  await runVerifier(task.id, projectRoot);
+  assert.equal(prompts().length, 7);
+  assert.ok(prompts()[5]!.startsWith("/aif-fix") && prompts()[5]!.includes("ALPHA"));
+});
+
+test("closure_after_second: a coder rework from Verify gets only the open items", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA"), blocker("b", "BETA")]),
+      verifyFail([blocker("a", "ALPHA"), blocker("b", "BETA")]),
+      verifyFail([blocker("V2", "BETA"), blocker("n", "BRAND-NEW")], {
+        closure: [{ id: "V1", status: "closed", evidence: "src/a.ts:1" }],
+      }),
+      { type: "ok", text: "Reworked" },
+    ],
+    0,
+  );
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  updateTaskStatus(task.id, "implementing", { reworkRequested: true });
+  await runImplementer(task.id, projectRoot);
+  const rework = prompts()[3]!;
+  assert.ok(rework.includes("REWORK REQUEST") && rework.includes("BETA"));
+  assert.ok(!rework.includes("ALPHA") && !rework.includes("BRAND-NEW"));
+});
+
+for (const via of ["full strategy", "review"] as const) {
+  test(`closure_after_second: the coder gets the usual comments, not the frozen list, after ${via}`, async (t) => {
+    const { task, projectRoot, prompts } = await setupClosureTask(
+      t,
+      [verifyFail([blocker("a", "ALPHA")]), verifyFail([blocker("a", "ALPHA")]), { type: "ok", text: "Reworked" }],
+      0,
+    );
+    for (let i = 0; i < 2; i += 1) {
+      await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+    }
+    if (via === "review") updateTaskStatus(task.id, "review");
+    else setHandoffRuntimeSettingsResolver({ resolveVerifyMaxFixAttempts: () => 0, resolveVerifyStrategy: () => "full" });
+    updateTaskStatus(task.id, "implementing", { reworkRequested: true, reviewComments: "USUAL-COMMENTS" });
+    await runImplementer(task.id, projectRoot);
+    const rework = prompts()[2]!;
+    assert.ok(rework.includes("USUAL-COMMENTS"));
+    assert.ok(!rework.includes("Only the findings Verify still has open"));
+  });
+}
+
+test("a full verification in between drops the frozen list", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [verifyFail([blocker("a", "ALPHA")]), verifyFail([blocker("a", "ALPHA")]), verifyFail([blocker("b", "BETA")]), verifyFail([blocker("b", "BETA")])],
+    0,
+  );
+  const verify = () => assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  const use = (strategy: "full" | "closure_after_second") =>
+    setHandoffRuntimeSettingsResolver({ resolveVerifyMaxFixAttempts: () => 0, resolveVerifyStrategy: () => strategy });
+  await verify();
+  await verify();
+  use("full");
+  await verify();
+  use("closure_after_second");
+  await verify();
+  assert.ok(prompts().every((p) => !p.includes(CLOSURE_MARK)));
+});
+
+test("closure_after_second keeps verifying in full until a blocking check names its findings", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [verifyFail([]), verifyFail([]), verifyFail([blocker("a", "ALPHA")]), verifyFail([])],
+    0,
+  );
+  for (let i = 0; i < 4; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  assert.deepEqual(prompts().map((p) => p.includes(CLOSURE_MARK)), [false, false, false, true]);
+});
+
+test("closure_after_second starts a new count after Verify passes", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(t, [
+    verifyFail([blocker("a", "ALPHA")]),
+    FIXED,
+    { type: "ok", text: PASSING_VERIFY },
+    verifyFail([blocker("b", "BETA")]),
+    FIXED,
+    { type: "ok", text: PASSING_VERIFY },
+  ]);
+  await runVerifier(task.id, projectRoot);
+  await runVerifier(task.id, projectRoot);
+  assert.equal(prompts().length, 6);
+  assert.ok(prompts().every((p) => !p.includes(CLOSURE_MARK)));
+});
+
+for (const strategy of ["full", "unset"] as const) {
+  test(`verifyStrategy ${strategy} keeps every verification full and stores nothing`, async (t) => {
+    const fail = verifyFail([blocker("a", "ALPHA finding")]);
+    const { task, projectRoot, prompts, sqlite } = await setupClosureTask(
+      t,
+      [fail, fail, fail, fail],
+      0,
+      strategy,
+    );
+    for (let i = 0; i < 4; i += 1) {
+      await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+      assert.deepEqual(sqlite.prepare("SELECT * FROM aifh_verify_closure").all(), []);
+    }
+    assert.equal(new Set(prompts()).size, 1, "all prompts are identical");
+    assert.ok(!prompts()[0]!.includes(CLOSURE_MARK));
+  });
+}
 
 // ---------------------------------------------------------------------------
 // reviewer.ts

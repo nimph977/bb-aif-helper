@@ -74,6 +74,7 @@ export interface HandoffCoreDeps {
   hasActiveCheckoutRun?: ThreadBridgeDeps["hasActiveCheckoutRun"];
   confirmExtraTaskWorkStopped?: ThreadBridgeDeps["confirmExtraTaskWorkStopped"];
   resolveVerifyMaxFixAttempts?: HandoffRuntimeSettingsResolver["resolveVerifyMaxFixAttempts"];
+  resolveVerifyStrategy?: HandoffRuntimeSettingsResolver["resolveVerifyStrategy"];
   resolveReviewSettings?: HandoffRuntimeSettingsResolver["resolveReviewSettings"];
   resolveGitOverride?: HandoffRuntimeSettingsResolver["resolveGitOverride"];
   invalidateThread?: ThreadBridgeDeps["invalidateThread"];
@@ -190,11 +191,13 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
 
   if (
     deps.resolveVerifyMaxFixAttempts !== undefined ||
+    deps.resolveVerifyStrategy !== undefined ||
     deps.resolveReviewSettings !== undefined ||
     deps.resolveGitOverride !== undefined
   ) {
     setHandoffRuntimeSettingsResolver({
       resolveVerifyMaxFixAttempts: deps.resolveVerifyMaxFixAttempts,
+      resolveVerifyStrategy: deps.resolveVerifyStrategy,
       resolveReviewSettings: deps.resolveReviewSettings,
       resolveGitOverride: deps.resolveGitOverride,
     });

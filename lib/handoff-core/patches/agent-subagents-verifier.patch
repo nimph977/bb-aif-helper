@@ -1,14 +1,31 @@
 --- a/packages/agent/src/subagents/verifier.ts
 +++ b/lib/handoff-core/agent/subagents/verifier.ts
-@@ -5,6 +5,7 @@
+@@ -5,6 +5,8 @@
  import { logActivity } from "../hooks.js";
  import { StageManualBlockError } from "../stageErrorHandler.js";
  import { executeSubagentQuery } from "../subagentQuery.js";
 +import { resolveVerifyMaxFixAttemptsOverride } from "../../seam/settings-overlay.js";
++import { clearVerifyClosure, openVerifyClosure } from "../../seam/verify-closure.js";
  
  const log = logger("verifier");
  
-@@ -80,7 +81,7 @@
+@@ -13,6 +15,7 @@
+   blocking?: boolean;
+   blockers?: unknown[];
+   suggestedCommand?: string;
++  closure?: unknown;
+ }
+ 
+ function extractVerifyGateResult(
+@@ -55,6 +58,7 @@
+         typeof suggested.command === "string"
+           ? suggested.command
+           : undefined,
++      closure: record.closure,
+     };
+   } catch {
+     return null;
+@@ -80,7 +84,7 @@
    const remediationEnabled = getEnv().AIF_AGENT_VERIFY_REMEDIATION_ENABLED;
  
    if (task.branchName && !task.isFix) {
@@ -17,7 +34,7 @@
        projectRoot,
        taskId,
        persistedBranchName: task.branchName,
-@@ -91,12 +92,13 @@
+@@ -91,12 +95,13 @@
      task.branchName && !task.isFix
        ? task.branchName
        : remediationEnabled
@@ -33,7 +50,38 @@
    const verifySlashCommand = "/aif-verify";
    const verificationScope = `IMPORTANT: Your working directory is ${projectRoot}
  All file reads, searches, and verification commands must stay within this directory. Do NOT navigate to parent directories or other projects.`;
-@@ -152,12 +154,12 @@
+@@ -119,6 +124,8 @@
+ Task title: ${task.title}
+ Task description: ${task.description}`;
+ 
++  const closure = remediationEnabled ? await openVerifyClosure(taskId) : null;
++
+   const workflowSpec = createRuntimeWorkflowSpec({
+     workflowKind: "verifier",
+     prompt,
+@@ -132,15 +139,19 @@
+ 
+   for (let fixAttempts = 0; ; fixAttempts++) {
+     let resultText: string;
++    const checkPrompt = closure?.promptFor(prompt) ?? prompt;
+     try {
+       ({ resultText } = await executeSubagentQuery({
+         taskId,
+         projectRoot,
+         agentName: "aif-verify",
+-        prompt,
++        prompt: checkPrompt,
+         profileMode: "review",
+         maxBudgetUsd: sidecarBudget,
+-        workflowSpec,
++        workflowSpec: {
++          ...workflowSpec,
++          promptInput: { ...workflowSpec.promptInput, prompt: checkPrompt },
++        },
+         workflowKind: "verifier",
+         fallbackSlashCommand: verifySlashCommand,
+       }));
+@@ -152,15 +163,15 @@
        );
      }
      if (!remediationEnabled && expectedBranch) {
@@ -47,8 +95,24 @@
 +      await assertCurrentBranch(projectRoot, expectedBranch);
      }
  
-     const gate = extractVerifyGateResult(resultText, remediationEnabled);
-@@ -242,7 +244,7 @@
+-    const gate = extractVerifyGateResult(resultText, remediationEnabled);
++    let gate = extractVerifyGateResult(resultText, remediationEnabled);
+     log.debug(
+       { taskId, fixAttempts, remediationEnabled, gateStatus: gate?.status ?? null },
+       "Verification report saved to task",
+@@ -171,6 +182,11 @@
+         "Verify stage did not return a valid final aif-gate-result. Review the Verification section before retrying.",
+       );
+     }
++    if (closure) {
++      const outcome = closure.settle(gate);
++      gate = outcome.gate;
++      if (outcome.summary) saveReport(taskId, "Verification closure", outcome.summary);
++    }
+     if (gate.status !== "fail" && gate.blocking !== true) break;
+ 
+     log.warn({ taskId, fixAttempts, maxFixAttempts }, "Verify stage returned blocking result");
+@@ -242,7 +258,7 @@
        });
        saveReport(taskId, `Verify remediation ${fixAttempts + 1}`, fixResult.resultText);
        if (expectedBranch) {
@@ -57,3 +121,10 @@
        }
      } catch (err) {
        log.error(
+@@ -255,5 +271,6 @@
+     }
+   }
+ 
++  clearVerifyClosure(taskId);
+   logActivity(taskId, "Agent", "verify stage complete (aif-verify)");
+ }
