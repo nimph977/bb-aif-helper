@@ -60,6 +60,7 @@ import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
 import { setHandoffRuntimeSettingsResolver } from "../lib/handoff-core/seam/settings-overlay.ts";
 import { setBbRuntimeAdapterDeps } from "../lib/handoff-core/seam/runtime-bootstrap.ts";
 import { unbindDb } from "../lib/handoff-core/shared/db.ts";
+import { resolveTaskAction } from "../lib/handoff-core/shared/stateMachine.ts";
 
 const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
 
@@ -1083,6 +1084,732 @@ test("runVerifier honors per-task verifyMaxFixAttempts override from Handoff UI 
   );
   assert.equal(spawnedCalls.length, 1, "must not spawn /aif-fix when verifyMaxFixAttempts=0");
   assert.ok(spawnedCalls[0]!.promptText.startsWith("/aif-verify"));
+});
+
+// ---------------------------------------------------------------------------
+// verifyStrategy: closure_after_second
+// ---------------------------------------------------------------------------
+
+const TESTS_OK = { status: "passed", commands: [{ command: "npm test", exit_code: 0, failed: 0, summary: "10 passed" }], failed: [], not_run: [] };
+
+function testsFailed(...names: string[]) {
+  return {
+    status: "failed",
+    commands: [{ command: "npm test", exit_code: 1, summary: `${names.length} failed` }],
+    failed: names.map((test) => ({ test, evidence: "AssertionError" })),
+  };
+}
+
+/** The check ran the project's tests and they passed, unless the gate says otherwise. */
+function verifyReport(text: string, gate: Record<string, unknown>): MockReply {
+  return { type: "ok", text: `${text}${gateResult({ tests: TESTS_OK, ...gate })}` };
+}
+
+function verifyPass(extra: Record<string, unknown> = {}): MockReply {
+  return verifyReport("Verified", { status: "pass", blocking: false, blockers: [], ...extra });
+}
+
+const closedItem = (id: string) => ({ id, status: "closed", evidence: "src/a.ts:1" });
+
+function verifyFail(blockers: unknown[], extra: Record<string, unknown> = {}): MockReply {
+  return verifyReport("Verification failed", {
+    status: "fail",
+    blocking: true,
+    blockers,
+    suggested_next: { command: "/aif-fix", reason: "fix" },
+    ...extra,
+  });
+}
+
+const FIXED: MockReply = { type: "ok", text: "Fixed" };
+
+function blocker(id: string, summary: string) {
+  return { id, severity: "error", file: "src/export.ts", summary };
+}
+
+/** Real pause and retry: the coordinator blocks the task, the owner's transition resumes it. */
+async function setupClosureTask(
+  t: test.TestContext,
+  replies: MockReply[],
+  maxFixAttempts = 1,
+  strategy: "full" | "closure_after_second" | "unset" = "closure_after_second",
+) {
+  const env = setupStageEnv(t, replies);
+  t.after(() => setHandoffRuntimeSettingsResolver(null));
+  setHandoffRuntimeSettingsResolver({
+    resolveVerifyMaxFixAttempts: () => maxFixAttempts,
+    ...(strategy !== "unset" ? { resolveVerifyStrategy: () => strategy } : {}),
+  });
+  const task = await createTask({
+    projectId: env.project.id,
+    title: "Closure",
+    description: "D",
+    autoMode: true,
+    skipReview: true,
+    runPostVerify: true,
+    useSubagents: false,
+  });
+  assert.ok(task);
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "verify", { plan: "# Plan\n- [x] Export endpoint" });
+  const retry = () => {
+    const blocked = findTaskById(task.id)!;
+    assert.equal(blocked.status, "blocked_external");
+    const resolved = resolveTaskAction(
+      { ...blocked, assignees: [] },
+      "retry_from_blocked",
+      { participantId: null, actorKind: "anonymous" } as never,
+    );
+    assert.ok(resolved.ok, JSON.stringify(resolved));
+    const { status, ...patch } = resolved.patch;
+    updateTaskStatus(task.id, status, patch as never);
+    assert.equal(findTaskById(task.id)?.status, "verify");
+  };
+  return { ...env, task, retry, prompts: () => env.spawnedCalls.map((c) => c.promptText) };
+}
+
+const CLOSURE_MARK = "CLOSURE-ONLY VERIFICATION";
+
+test("closure_after_second: checks 1-2 are full, check 3 and later fixes get only what check 2 left open, across pause and retry_from_blocked", async (t) => {
+  const first = blocker("task-1", "FIRST-CHECK finding");
+  const alpha = blocker("task-2", "ALPHA finding");
+  const beta = blocker("task-3", "BETA finding");
+  const { task, retry, prompts } = await setupClosureTask(t, [
+    verifyFail([first]), // check 1
+    FIXED,
+    verifyFail([alpha, beta]), // check 2 -> fix limit -> pause
+    verifyFail([beta, blocker("new", "BRAND-NEW finding")], {
+      closure: [
+        { id: "V1", status: "closed", evidence: "src/export.ts:10" },
+        { id: "V2", status: "open", evidence: "test fails" },
+      ],
+    }), // check 3
+    FIXED,
+    verifyFail([beta], { closure: [{ id: "V2", status: "open", evidence: "still fails" }] }), // check 4 -> pause
+    verifyReport("Closed", {
+      status: "pass",
+      blocking: false,
+      blockers: [],
+      closure: [{ id: "V2", status: "closed", evidence: "npm test: 10 passed" }],
+    }), // check 5
+  ]);
+
+  await pollAndProcess();
+  assert.equal(prompts().length, 3);
+  assert.ok(!prompts()[0]!.includes(CLOSURE_MARK));
+  assert.ok(!prompts()[2]!.includes(CLOSURE_MARK), "check 2 must stay a full verification");
+
+  retry();
+  await pollAndProcess();
+  const afterPause = prompts();
+  assert.equal(afterPause.length, 6);
+
+  const third = afterPause[3]!;
+  assert.ok(third.startsWith("/aif-verify"));
+  assert.ok(third.includes(`${CLOSURE_MARK} (check 3)`));
+  assert.ok(third.includes("ALPHA finding") && third.includes("BETA finding"));
+  assert.ok(!third.includes("FIRST-CHECK"), "findings of check 1 are not carried over");
+
+  const fix = afterPause[4]!;
+  assert.ok(fix.startsWith("/aif-fix"));
+  assert.ok(fix.includes("BETA finding"));
+  assert.ok(!fix.includes("ALPHA finding"), "the fixer must not get a closed finding");
+  assert.ok(!fix.includes("BRAND-NEW"), "a new finding of a closure check is not a blocker");
+
+  const fourth = afterPause[5]!;
+  assert.ok(fourth.includes(`${CLOSURE_MARK} (check 4)`));
+  assert.ok(fourth.includes("BETA finding") && !fourth.includes("ALPHA finding"));
+
+  retry();
+  await pollAndProcess();
+  assert.equal(prompts().length, 7);
+  assert.ok(prompts()[6]!.includes(`${CLOSURE_MARK} (check 5)`));
+  const done = findTaskById(task.id)!;
+  assert.equal(done.status, "done");
+  assert.ok(done.reviewComments?.includes("BRAND-NEW finding"), "a new finding stays in the report");
+  assert.ok(done.reviewComments?.includes("- V1: closed\n- V2: open"));
+});
+
+test("closure_after_second survives a return to the coder and starts over after re-planning", async (t) => {
+  const { task, project, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA finding")]),
+      verifyFail([blocker("a", "ALPHA finding")]),
+      verifyFail([], { closure: [] }),
+      verifyFail([blocker("b", "BETA finding")]),
+    ],
+    0,
+  );
+  assert.ok(project);
+  const verify = () => assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+
+  await verify();
+  updateTaskStatus(task.id, "implementing", { reworkRequested: true });
+  updateTaskStatus(task.id, "verify", {});
+  await verify();
+  updateTaskStatus(task.id, "implementing", { reworkRequested: true });
+  updateTaskStatus(task.id, "verify", {});
+  await verify();
+  assert.ok(!prompts()[1]!.includes(CLOSURE_MARK));
+  assert.ok(prompts()[2]!.includes(`${CLOSURE_MARK} (check 3)`));
+
+  updateTaskStatus(task.id, "planning", {});
+  updateTaskStatus(task.id, "verify", {});
+  await verify();
+  assert.ok(!prompts()[3]!.includes(CLOSURE_MARK), "a new plan gets full verifications again");
+});
+
+test("closure_after_second never passes on an unanswered, contradictory or unproven item", async (t) => {
+  const listed = [blocker("a", "ALPHA"), blocker("b", "BETA"), blocker("c", "GAMMA"), blocker("d", "DELTA")];
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail(listed),
+      verifyFail(listed),
+      verifyReport("Looks fine", {
+        status: "pass",
+        blocking: false,
+        blockers: [],
+        closure: [
+          { id: "V1", status: "closed", evidence: "src/a.ts:1" },
+          { id: "V2", status: "closed", evidence: " " },
+          { id: "V3", status: "closed", evidence: "src/c.ts:1" },
+          { id: "V3", status: "open", evidence: "test fails" },
+          { id: "V9", status: "closed", evidence: "unknown id" },
+        ],
+      }),
+      { type: "ok", text: "No gate at all" },
+      verifyReport("Looks fine", { status: "pass", blocking: false }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 5; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  for (const prompt of prompts().slice(3)) {
+    assert.ok(prompt.includes(`${CLOSURE_MARK} (check 4)`), "a check without a gate is not counted");
+    assert.ok(!prompt.includes("ALPHA"));
+    for (const open of ["BETA", "GAMMA", "DELTA"]) assert.ok(prompt.includes(open), open);
+  }
+});
+
+test("closure_after_second: blockers win over a contradicting closure answer", async (t) => {
+  const closure = [
+    { id: "V1", status: "closed", evidence: "tried, the test still fails" },
+    { id: "V2", status: "closed", evidence: "src/b.ts:1" },
+  ];
+  const listed = [blocker("task-1", "ALPHA"), blocker("task-2", "BETA")];
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail(listed),
+      verifyFail(listed),
+      verifyFail([], { closure }),
+      verifyFail(["something is broken"], { closure }),
+      verifyFail([blocker("V1", "ALPHA")], { closure }),
+      verifyFail([blocker("task-1", "ALPHA")], { closure: closure.slice(0, 1) }),
+      verifyFail([blocker("new", "NEW finding")], { closure }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 6; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  for (const prompt of prompts().slice(2, 5)) assert.ok(prompt.includes("ALPHA") && prompt.includes("BETA"));
+  assert.ok(prompts()[5]!.includes("ALPHA") && !prompts()[5]!.includes("BETA"));
+  await runVerifier(task.id, projectRoot);
+  assert.ok(prompts()[6]!.includes("ALPHA"), "only a genuinely new finding does not block");
+});
+
+test("closure_after_second fixes the open items after a pass that did not answer them", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA")]),
+      FIXED,
+      verifyFail([blocker("a", "ALPHA")]),
+      FIXED,
+      verifyPass(),
+      FIXED,
+      verifyReport("Closed", {
+        status: "pass",
+        blocking: false,
+        closure: [{ id: "V1", status: "closed", evidence: "src/a.ts:1" }],
+      }),
+    ],
+    5,
+  );
+  await runVerifier(task.id, projectRoot);
+  assert.equal(prompts().length, 7);
+  assert.ok(prompts()[5]!.startsWith("/aif-fix") && prompts()[5]!.includes("ALPHA"));
+});
+
+test("closure_after_second: a coder rework from Verify gets only the open items", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA"), blocker("b", "BETA")]),
+      verifyFail([blocker("a", "ALPHA"), blocker("b", "BETA")]),
+      verifyFail([blocker("V2", "BETA"), blocker("n", "BRAND-NEW")], {
+        closure: [{ id: "V1", status: "closed", evidence: "src/a.ts:1" }],
+      }),
+      { type: "ok", text: "Reworked" },
+    ],
+    0,
+  );
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  updateTaskStatus(task.id, "implementing", { reworkRequested: true });
+  await runImplementer(task.id, projectRoot);
+  const rework = prompts()[3]!;
+  assert.ok(rework.includes("REWORK REQUEST") && rework.includes("BETA"));
+  assert.ok(!rework.includes("ALPHA") && !rework.includes("BRAND-NEW"));
+});
+
+for (const via of ["full strategy", "review"] as const) {
+  test(`closure_after_second: the coder gets the usual comments, not the frozen list, after ${via}`, async (t) => {
+    const { task, projectRoot, prompts } = await setupClosureTask(
+      t,
+      [verifyFail([blocker("a", "ALPHA")]), verifyFail([blocker("a", "ALPHA")]), { type: "ok", text: "Reworked" }],
+      0,
+    );
+    for (let i = 0; i < 2; i += 1) {
+      await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+    }
+    if (via === "review") updateTaskStatus(task.id, "review");
+    else setHandoffRuntimeSettingsResolver({ resolveVerifyMaxFixAttempts: () => 0, resolveVerifyStrategy: () => "full" });
+    updateTaskStatus(task.id, "implementing", { reworkRequested: true, reviewComments: "USUAL-COMMENTS" });
+    await runImplementer(task.id, projectRoot);
+    const rework = prompts()[2]!;
+    assert.ok(rework.includes("USUAL-COMMENTS"));
+    assert.ok(!rework.includes("Only the findings Verify still has open"));
+  });
+}
+
+test("a full verification in between drops the frozen list", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [verifyFail([blocker("a", "ALPHA")]), verifyFail([blocker("a", "ALPHA")]), verifyFail([blocker("b", "BETA")]), verifyFail([blocker("b", "BETA")])],
+    0,
+  );
+  const verify = () => assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  const use = (strategy: "full" | "closure_after_second") =>
+    setHandoffRuntimeSettingsResolver({ resolveVerifyMaxFixAttempts: () => 0, resolveVerifyStrategy: () => strategy });
+  await verify();
+  await verify();
+  use("full");
+  await verify();
+  use("closure_after_second");
+  await verify();
+  assert.ok(prompts().every((p) => !p.includes(CLOSURE_MARK)));
+});
+
+test("closure_after_second keeps verifying in full until a blocking check names its findings", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [verifyFail([]), verifyFail([]), verifyFail([blocker("a", "ALPHA")]), verifyFail([])],
+    0,
+  );
+  for (let i = 0; i < 4; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  assert.deepEqual(prompts().map((p) => p.includes(CLOSURE_MARK)), [false, false, false, true]);
+});
+
+test("closure_after_second starts a new count after Verify passes", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(t, [
+    verifyFail([blocker("a", "ALPHA")]),
+    FIXED,
+    verifyPass(),
+    verifyFail([blocker("b", "BETA")]),
+    FIXED,
+    verifyPass(),
+  ]);
+  await runVerifier(task.id, projectRoot);
+  await runVerifier(task.id, projectRoot);
+  assert.equal(prompts().length, 6);
+  assert.ok(prompts().every((p) => !p.includes(CLOSURE_MARK)));
+});
+
+for (const strategy of ["full", "unset"] as const) {
+  test(`verifyStrategy ${strategy} keeps every verification full and stores nothing`, async (t) => {
+    const fail = verifyFail([blocker("a", "ALPHA finding")]);
+    const { task, projectRoot, prompts, sqlite } = await setupClosureTask(
+      t,
+      [fail, fail, fail, fail],
+      0,
+      strategy,
+    );
+    for (let i = 0; i < 4; i += 1) {
+      await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+      assert.deepEqual(sqlite.prepare("SELECT * FROM aifh_verify_closure").all(), []);
+    }
+    assert.equal(new Set(prompts()).size, 1, "all prompts are identical");
+    assert.ok(!prompts()[0]!.includes(CLOSURE_MARK));
+    assert.ok(!prompts()[0]!.includes("MANDATORY TEST RUN"));
+  });
+
+  test(`verifyStrategy ${strategy} ignores the tests field, as before`, async (t) => {
+    const { task, projectRoot, prompts, sqlite } = await setupClosureTask(
+      t,
+      [verifyPass({ tests: testsFailed("a.test.ts > one") })],
+      0,
+      strategy,
+    );
+    await runVerifier(task.id, projectRoot);
+    assert.equal(prompts().length, 1);
+    assert.deepEqual(sqlite.prepare("SELECT * FROM aifh_verify_closure").all(), []);
+  });
+}
+
+test("closure_after_second: a neighbouring test broken by the fix holds the stage across a pause, as its own item", async (t) => {
+  const { task, retry, prompts } = await setupClosureTask(t, [
+    verifyFail([blocker("a", "ALPHA finding")]), // check 1
+    FIXED,
+    verifyFail([blocker("a", "ALPHA finding")]), // check 2 -> pause
+    // check 3: ALPHA is closed, another test broke; the overall status wrongly says pass
+    verifyPass({ closure: [closedItem("V1")], tests: testsFailed("neighbour.test.ts > sums") }),
+    FIXED,
+    verifyFail([blocker("V2", "neighbour")], { tests: testsFailed("neighbour.test.ts > sums") }), // check 4 -> pause
+    verifyPass({ closure: [closedItem("V2")] }), // check 5
+  ]);
+  await pollAndProcess();
+  retry();
+  await pollAndProcess();
+  assert.equal(prompts().length, 6);
+  for (const prompt of prompts()) {
+    if (prompt.startsWith("/aif-verify")) assert.ok(prompt.includes("MANDATORY TEST RUN"));
+  }
+  const fix = prompts()[4]!;
+  assert.ok(fix.includes("Do not delete, skip or weaken a test"));
+  assert.ok(fix.startsWith("/aif-fix") && fix.includes('"id":"V2"') && fix.includes("neighbour.test.ts > sums"));
+  assert.ok(!fix.includes("ALPHA"));
+
+  retry();
+  await pollAndProcess();
+  const fifth = prompts()[6]!;
+  assert.ok(fifth.includes(`${CLOSURE_MARK} (check 5)`));
+  assert.equal(fifth.split('"kind":"test_failure"').length, 2, "the same failure is one item");
+  assert.ok(fifth.includes('"id":"V2"') && !fifth.includes("ALPHA"));
+  const done = findTaskById(task.id)!;
+  assert.equal(done.status, "done");
+  assert.ok(done.reviewComments?.includes("- failing: neighbour.test.ts > sums"));
+});
+
+test("closure_after_second: a failing test holds checks 1 and 2 even when the gate passes", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyPass({ tests: testsFailed("a.test.ts > one") }),
+      verifyPass({ status: "warn", tests: testsFailed("a.test.ts > one", "b.test.ts > two") }),
+      verifyPass({ closure: [closedItem("V1"), closedItem("V2")], tests: testsFailed("b.test.ts > two") }),
+      verifyPass({ closure: [closedItem("V2")] }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  await runVerifier(task.id, projectRoot);
+  assert.ok(!prompts()[1]!.includes(CLOSURE_MARK));
+  assert.ok(prompts()[2]!.includes("a.test.ts > one") && prompts()[2]!.includes("b.test.ts > two"));
+  assert.ok(!prompts()[3]!.includes("a.test.ts > one"), "one test passed, the other still holds the stage");
+  assert.ok(prompts()[3]!.includes("b.test.ts > two"));
+});
+
+for (const summary of [
+  "Missing null check in export",
+  "Add a test for the failed login path",
+  "No tests cover the broken import",
+  "0 tests failed, but the docs link is outdated",
+  "Add tests for what happens when login fails",
+  "No test covers the case when upload fails",
+  "Tests do not check that the parser fails on empty input",
+  "Нет теста на случай, когда загрузка падает",
+]) test(`closure_after_second: a new finding without a failing test does not hold the stage: ${summary}`, async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA")]),
+      verifyFail([blocker("a", "ALPHA")]),
+      verifyFail([{ ...blocker("new", summary), evidence: "tests pass; a link is broken" }], { closure: [closedItem("V1")] }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 2; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  await runVerifier(task.id, projectRoot);
+  assert.equal(prompts().length, 3);
+});
+
+// Every way a report can hide a failing test, or say nothing about the tests at all.
+for (const [name, extra, expected] of [
+  ["no tests field", { tests: undefined }, "tests_not_run"],
+  ["a malformed tests field", { tests: "all good" }, "tests_not_run"],
+  ["tests not run", { tests: { status: "not_run", reason: "no time" } }, "tests_not_run"],
+  ["passed without saying what did not run", { tests: { ...TESTS_OK, not_run: undefined } }, "tests_not_run"],
+  ["passed with a command that did not run", { tests: { ...TESTS_OK, not_run: ["npm run e2e: no docker"] } }, "tests_not_run"],
+  ["none for tests that could not run", { tests: { status: "none", reason: "npm test not run: no database" } }, "tests_not_run"],
+  ["passed, but the summary counts failures", { tests: { status: "passed", commands: [{ command: "npm test | tail", exit_code: 0, summary: "3 failed, 117 passed" }] } }, "npm test | tail"],
+  ["passed, but a command has a failed status", { tests: { status: "passed", commands: [{ command: "npm test", exit_code: 0, status: "failed" }] } }, "npm test"],
+  ["passed, but a command counts failures", { tests: { ...TESTS_OK, commands: [{ command: "npm test", exit_code: 0, failed: 2 }] } }, "npm test"],
+  ["passed, but suites failed", { tests: { ...TESTS_OK, commands: [{ command: "npm test", exit_code: 0, summary: "2 test suites failed, 10 passed" }] } }, "npm test"],
+  ["a failing test only in an unknown closure answer", { closure: [closedItem("V1"), { id: "x.test.ts", status: "open", evidence: "fails" }] }, "x.test.ts: fails"],
+  ["passed with a null list of commands that did not run", { tests: { ...TESTS_OK, not_run: null } }, "tests_not_run"],
+  ["passed, but a command is marked as not run", { tests: { ...TESTS_OK, commands: [{ command: "npm run e2e", exit_code: 0, status: "not_run" }] } }, "tests_not_run"],
+  ["a bare count of failures", { tests: { ...TESTS_OK, failed: 2 } }, "no failing test was named"],
+  ["a failures array next to a clean report", { tests: { ...TESTS_OK, failures: [{ test: "x.test.ts > one" }] } }, "x.test.ts > one"],
+  ["a blocker marked as a failing test", { status: "fail", blocking: true, blockers: [{ id: "t", kind: "test_failure", summary: "sums are wrong" }] }, "sums are wrong"],
+  ["a failing test without an id in blockers", { status: "fail", blocking: true, blockers: ["npm test exits with code 1"] }, "npm test exits with code 1"],
+  ["passed without a command", { tests: { status: "passed", commands: [] } }, "tests_not_run"],
+  ["passed without an exit code", { tests: { status: "passed", commands: [{ command: "npm test" }] } }, "tests_not_run"],
+  ["none without a reason", { tests: { status: "none" } }, "tests_not_run"],
+  ["passed with a non-zero exit code", { tests: { status: "passed", commands: [{ command: "npm test", exit_code: 1 }] } }, "npm test"],
+  ["passed with one of two commands failing", { tests: { status: "passed", commands: [{ command: "npm test", exit_code: 0 }, { command: "npm run e2e", exit_code: "2" }] } }, "npm run e2e"],
+  ["passed with a failing test listed", { tests: { ...TESTS_OK, failed: ["x.test.ts > flaky"] } }, "x.test.ts > flaky"],
+  ["failed without any name", { tests: { status: "failed" } }, "no failing test was named"],
+  ["a failing test named only in blockers", { status: "fail", blocking: true, blockers: [blocker("n", "tests/x.test.ts now fails")] }, "tests/x.test.ts now fails"],
+] as const) {
+  test(`closure_after_second does not pass silently: ${name}`, async (t) => {
+    const reply = () => verifyPass({ closure: [closedItem("V1")], ...extra });
+    const { task, projectRoot, prompts } = await setupClosureTask(
+      t,
+      [
+        verifyFail([blocker("a", "ALPHA")]),
+        verifyFail([blocker("a", "ALPHA")]),
+        reply(),
+        FIXED,
+        verifyPass({ closure: [closedItem("V2")] }),
+      ],
+      0,
+    );
+    for (let i = 0; i < 2; i += 1) {
+      await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+    }
+    setHandoffRuntimeSettingsResolver({
+      resolveVerifyMaxFixAttempts: () => 1,
+      resolveVerifyStrategy: () => "closure_after_second",
+    });
+    await runVerifier(task.id, projectRoot);
+    assert.equal(prompts().length, 5);
+    assert.ok(prompts()[3]!.startsWith("/aif-fix") && prompts()[3]!.includes(expected), prompts()[3]);
+    assert.ok(prompts()[4]!.includes('"id":"V2"') && !prompts()[4]!.includes("ALPHA"));
+  });
+}
+
+test("closure_after_second: checks 1 and 2 without a proven test run do not pass either", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [verifyPass({ tests: undefined }), verifyPass({ tests: { status: "not_run" } }), verifyPass()],
+    0,
+  );
+  for (let i = 0; i < 2; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  await runVerifier(task.id, projectRoot); // a proven run closes the missing one without a separate answer
+  assert.ok(prompts()[2]!.includes("tests_not_run"));
+});
+
+test("closure_after_second: a project without tests passes", async (t) => {
+  const none = { status: "none", no_tests: true, reason: "no test script and no test files" };
+  const { task, projectRoot, prompts } = await setupClosureTask(t, [verifyPass({ tests: none })], 0);
+  await runVerifier(task.id, projectRoot);
+  assert.equal(prompts().length, 1);
+});
+
+test("closure_after_second: a test item needs evidence and a run that does not contradict it, and reopens when it fails again", async (t) => {
+  const failing = testsFailed("a.test.ts > one");
+  const unnamed = { status: "failed", commands: [{ command: "npm test", exit_code: 1 }] };
+  const both = { closure: [closedItem("V1"), closedItem("V2")] };
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA")]),
+      verifyFail([blocker("a", "ALPHA")], { tests: failing }), // V1 ALPHA, V2 the test
+      verifyPass({ closure: [closedItem("V1")] }), // 3: no answer for V2
+      verifyPass({ ...both, tests: { status: "none", no_tests: true, reason: "the test file is gone" } }), // 4
+      verifyPass({ ...both, tests: unnamed }), // 5: may still be V2; adds V3 for the command
+      verifyPass({ closure: [closedItem("V2")], tests: { ...failing, failed: [{ id: "V2", test: "one (renamed)" }] } }), // 6: V2 stays
+      verifyPass({ closure: [closedItem("V2")] }), // 7: V2 closed, V3 not answered
+      verifyPass({ closure: [closedItem("V3")], tests: failing }), // 8: V2 fails again
+      verifyPass({ closure: [closedItem("V2"), closedItem("V3")] }), // 9
+    ],
+    0,
+  );
+  const open = (index: number) => [...prompts()[index]!.matchAll(/"id":"(V\d+)","finding"/g)].map((m) => m[1]);
+  for (let i = 0; i < 8; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  await runVerifier(task.id, projectRoot);
+  assert.deepEqual([2, 3, 4, 5, 6, 7, 8].map(open), [
+    ["V1", "V2"],
+    ["V2"],
+    ["V2"],
+    ["V2", "V3"],
+    ["V2", "V3"],
+    ["V3"],
+    ["V2", "V3"],
+  ]);
+});
+
+test("closure_after_second: a failing test under the original id of a closed finding still holds the stage", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA")]),
+      verifyFail([blocker("a", "ALPHA"), blocker("b", "BETA")]),
+      verifyFail([blocker("V2", "BETA")], { closure: [closedItem("V1")] }),
+      verifyFail([blocker("a", "foo_test.go: TestSum fails")], { closure: [closedItem("V2")] }),
+      verifyPass({ closure: [closedItem("V3")] }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 4; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  await runVerifier(task.id, projectRoot);
+  assert.ok(prompts()[4]!.includes("TestSum fails") && !prompts()[4]!.includes("ALPHA") && !prompts()[4]!.includes("BETA"));
+});
+
+for (const tests of [
+  { ...TESTS_OK, reason: "All mandatory commands ran without failures; no tests were skipped" },
+  { ...TESTS_OK, commands: [{ command: "npm test", exit_code: 0, summary: "118 passed, 2 skipped (not run on Linux), 0 failed" }] },
+  { status: "none", no_tests: true, not_run: [], reason: "nothing found", commands: [{ command: "git ls-files | grep test", exit_code: 1 }] },
+  { status: "none", no_tests: true, reason: "stub", commands: [{ command: "npm test", exit_code: 1, summary: "Error: no test specified" }] },
+]) {
+  test(`closure_after_second passes a clean check in the verifier's own words: ${JSON.stringify(tests).slice(0, 200)}`, async (t) => {
+    const { task, projectRoot, prompts } = await setupClosureTask(t, [verifyPass({ tests })], 0);
+    await runVerifier(task.id, projectRoot);
+    assert.equal(prompts().length, 1);
+  });
+}
+
+test("closure_after_second: a closed test answered as open again, or named only in blockers, is not lost", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA")]),
+      verifyFail([blocker("a", "ALPHA")], { tests: testsFailed("x > one") }), // V2 x > one
+      verifyFail([{ id: "e", kind: "test_failure", test: "login.spec.ts", summary: "times out" }], {
+        closure: [closedItem("V2")],
+        tests: testsFailed("y > two"),
+      }), // V2 closed, V3 y > two, V4 login.spec.ts
+      verifyPass({ closure: [closedItem("V1"), closedItem("V3"), closedItem("V4"), { id: "V2", status: "open", evidence: "fails again" }] }),
+      verifyPass({ closure: [closedItem("V2")] }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 4; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  await runVerifier(task.id, projectRoot);
+  const open = (index: number) => [...prompts()[index]!.matchAll(/"id":"(V\d+)","finding"/g)].map((m) => m[1]);
+  assert.deepEqual([2, 3, 4].map(open), [["V1", "V2"], ["V1", "V3", "V4"], ["V2"]]);
+});
+
+test("closure_after_second: an incomplete run stays listed next to a new failing test", async (t) => {
+  const not_run = [{ command: "npm run e2e", reason: "no docker" }];
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA")]),
+      verifyFail([blocker("a", "ALPHA")], { tests: { ...TESTS_OK, status: "not_run", not_run } }), // V2: no full run
+      verifyPass({ closure: [closedItem("V1")], tests: { ...testsFailed("x > one"), not_run } }), // V3: x > one
+      verifyPass({ closure: [closedItem("V3")], tests: { ...TESTS_OK, not_run } }), // nothing about V3 is proven
+      verifyPass({ closure: [closedItem("V3")] }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 4; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  await runVerifier(task.id, projectRoot);
+  const open = (index: number) => [...prompts()[index]!.matchAll(/"id":"(V\d+)","finding"/g)].map((m) => m[1]);
+  assert.deepEqual([2, 3, 4].map(open), [["V1", "V2"], ["V2", "V3"], ["V2", "V3"]]);
+});
+
+test("closure_after_second: a stub test command does not trap a project without tests", async (t) => {
+  const stub = {
+    status: "failed",
+    commands: [{ command: "npm test", exit_code: 1, summary: "no test specified" }],
+    failed: [{ test: "npm test", evidence: "no test specified" }],
+  };
+  const { task, projectRoot } = await setupClosureTask(
+    t,
+    [
+      verifyPass({ tests: stub }),
+      verifyPass({ tests: stub }),
+      verifyPass({
+        closure: [closedItem("V1")],
+        tests: { status: "none", no_tests: true, reason: "npm test is the default stub, no test files" },
+      }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 2; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  await runVerifier(task.id, projectRoot);
+});
+
+test("closure_after_second: a closed test named again in blockers reopens, and every failing command stays listed", async (t) => {
+  const e2e = { command: "npm run e2e", exit_code: 2 };
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA")]),
+      verifyPass({ tests: { status: "failed", commands: [e2e] } }), // V1 is the e2e command
+      verifyPass({
+        closure: [closedItem("V1")],
+        tests: { ...testsFailed("unit x"), commands: [{ command: "npm test", exit_code: 1 }, e2e] },
+      }), // V1 still fails; V2 unit x, V3 npm test
+      verifyPass({ closure: [closedItem("V1"), closedItem("V2")] }), // V3 is left
+      verifyFail([{ id: "V2", summary: "again" }], { closure: [closedItem("V3")] }),
+      verifyPass({ closure: [closedItem("V2")] }),
+    ],
+    0,
+  );
+  const open = (index: number) => [...prompts()[index]!.matchAll(/"id":"(V\d+)","finding"/g)].map((m) => m[1]);
+  for (let i = 0; i < 5; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  await runVerifier(task.id, projectRoot);
+  assert.deepEqual([2, 3, 4, 5].map(open), [["V1"], ["V1", "V2", "V3"], ["V3"], ["V2"]]);
+});
+
+test("closure_after_second: a coder rework from Verify also gets the failing test", async (t) => {
+  const { task, projectRoot, prompts } = await setupClosureTask(
+    t,
+    [
+      verifyFail([blocker("a", "ALPHA")]),
+      verifyFail([blocker("a", "ALPHA")]),
+      verifyPass({ closure: [closedItem("V1")], tests: testsFailed("n.test.ts > sums") }),
+      { type: "ok", text: "Reworked" },
+      verifyPass({ closure: [] }),
+    ],
+    0,
+  );
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  }
+  updateTaskStatus(task.id, "implementing", { reworkRequested: true });
+  await runImplementer(task.id, projectRoot);
+  assert.ok(prompts()[3]!.includes("Do not delete, skip or weaken a test"));
+  assert.ok(prompts()[3]!.includes("n.test.ts > sums") && !prompts()[3]!.includes("ALPHA"));
+  updateTaskStatus(task.id, "verify", {});
+  await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  assert.ok(prompts()[4]!.includes(`${CLOSURE_MARK} (check 4)`) && prompts()[4]!.includes("n.test.ts > sums"));
 });
 
 // ---------------------------------------------------------------------------

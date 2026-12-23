@@ -1,10 +1,10 @@
 --- a/packages/agent/src/subagents/implementer.ts
 +++ b/lib/handoff-core/agent/subagents/implementer.ts
-@@ -1,6 +1,17 @@
+@@ -1,5 +1,17 @@
 -import { existsSync, readFileSync } from "node:fs";
 -import { resolve } from "node:path";
 +import { existsSync, readFileSync } from "../../seam/host-fs.js";
- import {
++import {
 +  getChangedFilesBetween,
 +  getGitStatus,
 +  type HwaGitStatus,
@@ -16,11 +16,11 @@
 +  formatWorkspaceChangeEvidenceForPrompt,
 +  type WorkspaceChangeEvidence,
 +} from "../../seam/checklist-sync-guard.js";
-+import {
++import { verifyReworkFindings } from "../../seam/verify-closure.js";
+ import {
    findProjectById,
    findTaskById,
-   getLatestReworkComment,
-@@ -75,23 +86,23 @@
+@@ -75,23 +87,23 @@
    );
  }
  
@@ -51,7 +51,7 @@
      if (content.length > 0) return content;
    }
  
-@@ -111,11 +122,37 @@
+@@ -111,11 +123,37 @@
    };
  }
  
@@ -89,7 +89,7 @@
  }): Promise<string> {
    const prompt = `You are finalizing task checklist state in a markdown implementation plan.
  
-@@ -125,6 +162,9 @@
+@@ -125,6 +163,9 @@
  TASK DESCRIPTION:
  ${input.task.description}
  
@@ -99,7 +99,7 @@
  IMPLEMENTATION RESULT LOG (source of truth for what was done):
  ${input.implementationResult}
  
-@@ -139,7 +179,8 @@
+@@ -139,7 +180,8 @@
  3) Do not rewrite structure, titles, ordering, prose, or dependencies.
  4) Preserve all unchecked tasks that are not completed yet.
  5) Output markdown only.
@@ -109,7 +109,7 @@
  
    const workflowSpec = createRuntimeWorkflowSpec({
      workflowKind: "implementer_checklist_sync",
-@@ -187,7 +228,7 @@
+@@ -187,7 +229,7 @@
    // release us to the current HEAD — `restorePersistedBranch` throws instead
    // of the "skipped" shortcut `ensureFeatureBranch` uses.
    if (task.branchName && !task.isFix) {
@@ -118,7 +118,7 @@
        projectRoot,
        taskId,
        persistedBranchName: task.branchName,
-@@ -199,8 +240,8 @@
+@@ -199,8 +241,8 @@
    const implementerBudget = project?.implementerMaxBudgetUsd ?? null;
    const useSubagents = task.useSubagents;
    const executionName = useSubagents ? AGENT_NAME : "aif-implement";
@@ -129,7 +129,7 @@
    const selectedPlan = canonicalPlan ?? task.plan;
    const effectivePlanPath = task.isFix ? cfg.paths.fix_plan : task.planPath || cfg.paths.plan;
    const planSection = `@${effectivePlanPath}`;
-@@ -236,7 +277,7 @@
+@@ -236,7 +278,7 @@
      const noOpResult =
        "No pending tasks detected in plan (all tasks already completed). " +
        "Implementer skipped coordinator execution.";
@@ -138,7 +138,16 @@
        taskId,
        planText: selectedPlan,
        projectRoot,
-@@ -365,6 +406,8 @@
+@@ -279,7 +321,7 @@
+ REWORK_COMMENT
+ 
+ <<<FULL_REVIEW_COMMENTS
+-${task.reviewComments ?? "No review comments available."}
++${(await verifyReworkFindings(taskId)) ?? task.reviewComments ?? "No review comments available."}
+ FULL_REVIEW_COMMENTS
+ 
+ <<<BLOCKING_FINDINGS_SNAPSHOT
+@@ -365,6 +407,8 @@
      },
    });
  
@@ -147,7 +156,7 @@
    const { resultText } = await executeSubagentQuery({
      taskId,
      projectRoot,
-@@ -383,7 +426,7 @@
+@@ -383,7 +427,7 @@
    // Step 1.4), we MUST block before persisting plan/log — otherwise we
    // attribute diffs from a different branch to this task.
    if (task.branchName && !task.isFix) {
@@ -156,7 +165,7 @@
    }
  
    let finalResultText = resultText;
-@@ -392,7 +435,27 @@
+@@ -392,7 +436,27 @@
      throw new Error("Implementer blocked by permissions");
    }
  
@@ -185,7 +194,7 @@
    let checklistAutoSynced = false;
    const checklistBeforeSync = getChecklistProgress(syncedPlan);
  
-@@ -406,6 +469,7 @@
+@@ -406,6 +470,7 @@
        projectRoot,
        planText: syncedPlan,
        implementationResult: finalResultText,
@@ -193,14 +202,10 @@
      });
      if (looksLikeFullPlanUpdate(syncedPlan, repairedPlan)) {
        syncedPlan = repairedPlan;
-@@ -414,6 +478,34 @@
-       log.warn(
-         { taskId },
-         "Checklist auto-sync returned non-plan-like response, keeping original plan",
-+      );
-+    }
-+  }
-+
+@@ -418,11 +483,39 @@
+     }
+   }
+ 
 +  let blockedChecklistItems: string[] = [];
 +  if (selectedPlan && syncedPlan) {
 +    const guardResult = enforceChecklistSyncEvidence({
@@ -225,10 +230,11 @@
 +          changedTestFiles: workspaceEvidence.changedTestFiles,
 +        },
 +        "Checklist sync guard kept task item(s) unchecked because required new test evidence was missing",
-       );
-     }
-   }
-@@ -422,7 +514,7 @@
++      );
++    }
++  }
++
+   // Second post-run drift check: `runChecklistSyncQuery` itself spawns a
    // subagent. Even if the main implementer ended on the right HEAD, the sync
    // pass can switch branches mid-flow. Re-assert before persisting plan/log.
    if (task.branchName && !task.isFix) {
@@ -237,7 +243,7 @@
    }
  
    const checklistAfterSync = getChecklistProgress(syncedPlan);
-@@ -441,6 +533,11 @@
+@@ -441,6 +534,11 @@
    if (checklistAutoSynced) {
      finalResultNotes.push("[note] Plan checklist auto-synced after implementation.");
    }
@@ -249,7 +255,7 @@
    if (checklistWarning) {
      finalResultNotes.push(checklistWarning);
    }
-@@ -451,7 +548,7 @@
+@@ -451,7 +549,7 @@
  
    const nowIso = new Date().toISOString();
    if (syncedPlan) {

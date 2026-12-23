@@ -11,6 +11,7 @@ import {
   formatWorkspaceChangeEvidenceForPrompt,
   type WorkspaceChangeEvidence,
 } from "../../seam/checklist-sync-guard.js";
+import { verifyReworkFindings } from "../../seam/verify-closure.js";
 import {
   findProjectById,
   findTaskById,
@@ -320,7 +321,7 @@ ${formatReworkCommentForPrompt(latestReworkComment)}
 REWORK_COMMENT
 
 <<<FULL_REVIEW_COMMENTS
-${task.reviewComments ?? "No review comments available."}
+${(await verifyReworkFindings(taskId)) ?? task.reviewComments ?? "No review comments available."}
 FULL_REVIEW_COMMENTS
 
 <<<BLOCKING_FINDINGS_SNAPSHOT

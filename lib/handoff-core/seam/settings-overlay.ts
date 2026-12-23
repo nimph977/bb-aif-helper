@@ -5,6 +5,9 @@ export type HandoffCommitMode = "none" | "commit" | "commit_and_push";
 
 export type HandoffReviewStrategy = AutoReviewStrategy | "search_then_close";
 
+/** `closure_after_second`: two full verifications, then only what the second one left open. */
+export type HandoffVerifyStrategy = "full" | "closure_after_second";
+
 export interface HandoffReviewSettingsOverride {
   reviewStrategy?: HandoffReviewStrategy;
   runSecurityAudit?: boolean;
@@ -21,6 +24,9 @@ export interface HandoffGitOverride {
 
 export interface HandoffRuntimeSettingsResolver {
   resolveVerifyMaxFixAttempts?: (taskId: string) => Promise<number | null> | number | null;
+  resolveVerifyStrategy?: (
+    taskId: string,
+  ) => Promise<HandoffVerifyStrategy | null> | HandoffVerifyStrategy | null;
   resolveReviewSettings?: (
     taskId: string,
   ) => Promise<HandoffReviewSettingsOverride | null> | HandoffReviewSettingsOverride | null;
@@ -47,6 +53,13 @@ export async function resolveVerifyMaxFixAttemptsOverride(
     return null;
   }
   return Math.min(10, value);
+}
+
+export async function resolveVerifyStrategyOverride(
+  taskId: string,
+): Promise<HandoffVerifyStrategy> {
+  const value = await activeResolver?.resolveVerifyStrategy?.(taskId);
+  return value === "closure_after_second" ? value : "full";
 }
 
 export async function resolveReviewSettingsOverride(
