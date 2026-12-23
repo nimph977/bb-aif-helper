@@ -66,6 +66,41 @@ test('mergeBranchToBase merges feature branch into main and pushes to origin, to
   assert.equal(existsSync(path.join(repoDir, 'AGENTS.md.ssd-2026-11-24')), true);
 });
 
+test('mergeBranchToBase completes locally and never pushes without explicit push: true', async t => {
+  for (const linked of [false, true]) {
+    const { repoDir, originDir, baseTmp } = makeRepoWithOrigin(t);
+    const originBefore = git(originDir, ['rev-parse', 'refs/heads/main']);
+    const root = linked ? path.join(baseTmp, 'wt-feature') : repoDir;
+    git(repoDir, linked ? ['worktree', 'add', '-b', 'feature', root] : ['switch', '-c', 'feature']);
+    writeFileSync(path.join(root, 'feature.ts'), 'export const x = 1;\n', 'utf8');
+    git(root, ['add', 'feature.ts']);
+    git(root, ['commit', '--no-verify', '-m', 'feat']);
+
+    const input = { root, sourceBranch: 'feature', baseBranch: 'main' };
+    const res = await mergeBranchToBase(input);
+    assert.equal(res.ok, true, res.error ?? undefined);
+    assert.equal(res.merged, true);
+    assert.equal(res.pushed, false);
+    assert.equal(res.pushError, null);
+    const mainSha = git(repoDir, ['rev-parse', 'refs/heads/main']);
+    assert.equal(mainSha, git(repoDir, ['rev-parse', 'refs/heads/feature']));
+    assert.equal(res.mergeCommitSha, mainSha);
+
+    // A repeat click sees main ahead of origin/main but still must not push it.
+    const again = await mergeBranchToBase(input);
+    assert.equal(again.ok, true, again.error ?? undefined);
+    assert.equal(again.alreadyUpToDate, true);
+    assert.equal(again.pushed, false);
+    assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), mainSha);
+    assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), originBefore);
+
+    // The explicit push path still delivers the locally merged base branch.
+    const pushed = await mergeBranchToBase({ ...input, push: true });
+    assert.equal(pushed.pushed, true, pushed.pushError ?? undefined);
+    assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), mainSha);
+  }
+});
+
 test('mergeBranchToBase refuses when tracked files have uncommitted changes', async t => {
   const { repoDir } = makeRepoWithOrigin(t);
   git(repoDir, ['checkout', '-b', 'feature/dirty']);

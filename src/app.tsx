@@ -540,6 +540,7 @@ export function PlanDocument({
   return WideBlock ? <WideBlock fit="content">{section}</WideBlock> : section;
 }
 
+const MERGE_PUSH_NOTE = 'На GitHub не отправляется: git push — отдельно, вручную.';
 const PLAN_LOCKED_ACTION_IDS = new Set([
   'implement',
   'execute-fix',
@@ -757,38 +758,20 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         target: snapshot?.target?.path ?? '',
         phase: snapshot?.phase ?? 'unknown',
         fingerprint: snapshot?.fingerprint,
-        push: true,
       }));
       if (!mounted.current) return;
       let hadMergeError = false;
       if (!res.ok) {
         hadMergeError = true;
         setError(res.error || `Не удалось слить ${mergeBranch} в ${mergeBaseBranch}.`);
-      } else if (res.alreadyUpToDate) {
-        if (res.pushError) {
-          hadMergeError = true;
-          const msg = `Ветка ${mergeBranch} уже слита в ${mergeBaseBranch} локально, но push не удался: ${res.pushError}`;
-          setError(msg);
-          toast.error(msg);
-        } else {
-          const msg = res.pushed
-            ? `Ветка ${mergeBaseBranch} уже актуальна и отправлена на origin.`
-            : `Ветка ${mergeBranch} уже слита в ${mergeBaseBranch}.`;
-          setNotice(msg);
-          toast.success(msg);
-        }
-      } else if (res.pushed) {
+      } else {
         const shaPart = res.mergeCommitSha ? ` (${res.mergeCommitSha.slice(0, 7)})` : '';
         const checkoutPart = res.checkedOutBaseBranch ? ` · текущая ветка теперь ${mergeBaseBranch}` : '';
-        const msg = `Ветка ${mergeBranch} слита в ${mergeBaseBranch}${shaPart} и отправлена на origin${checkoutPart}.`;
+        const msg = res.alreadyUpToDate
+          ? `Ветка ${mergeBranch} уже слита в ${mergeBaseBranch} локально. ${MERGE_PUSH_NOTE}`
+          : `Ветка ${mergeBranch} слита в ${mergeBaseBranch}${shaPart} локально${checkoutPart}. ${MERGE_PUSH_NOTE}`;
         setNotice(msg);
         toast.success(msg);
-      } else {
-        hadMergeError = true;
-        const checkoutPart = res.checkedOutBaseBranch ? ` (текущая ветка теперь ${mergeBaseBranch})` : '';
-        const msg = `Слито локально в ${mergeBaseBranch}${checkoutPart}, но push не удался: ${res.pushError || 'проверьте доступ к origin'}`;
-        setError(msg);
-        toast.error(msg);
       }
       await refresh(false, true, hadMergeError);
     } catch (e) {
@@ -907,7 +890,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     <Hint
       key="merge-to-base"
       text={[
-        `Слить ветку ${mergeBranch} в ${mergeBaseBranch} (${mergeAheadCount} ${pluralRu(mergeAheadCount ?? 1, 'коммит', 'коммита', 'коммитов')}), переключиться на ${mergeBaseBranch} (если не открыта в другом worktree) и выполнить git push`,
+        `Слить ветку ${mergeBranch} в ${mergeBaseBranch} (${mergeAheadCount} ${pluralRu(mergeAheadCount ?? 1, 'коммит', 'коммита', 'коммитов')}) локально и переключиться на ${mergeBaseBranch} (если не открыта в другом worktree). ${MERGE_PUSH_NOTE}`,
         planActiveElsewhere ? 'План уже выполняется в другом чате' : busy && stateText ? `Сейчас: ${stateText}` : '',
       ].filter(Boolean).join('\n')}
     >
@@ -6102,33 +6085,17 @@ function HandoffRunCard() {
           threadId,
           sourceBranch: run.branchName!,
           baseBranch: run.baseBranch!,
-          push: true,
         }));
         if (!res.ok) {
           setError(res.error || `Не удалось слить ${run.branchName} в ${run.baseBranch}.`);
-        } else if (res.alreadyUpToDate) {
-          if (res.pushError) {
-            const msg = `Ветка ${run.branchName} уже слита в ${run.baseBranch} локально, но push не удался: ${res.pushError}`;
-            setError(msg);
-            toast.error(msg);
-          } else {
-            const msg = res.pushed
-              ? `Ветка ${run.baseBranch} уже актуальна и отправлена на origin.`
-              : `Ветка ${run.branchName} уже слита в ${run.baseBranch}.`;
-            setMergeNotice(msg);
-            toast.success(msg);
-          }
-        } else if (res.pushed) {
+        } else {
           const shaPart = res.mergeCommitSha ? ` (${res.mergeCommitSha.slice(0, 7)})` : '';
           const checkoutPart = res.checkedOutBaseBranch ? ` · текущая ветка теперь ${run.baseBranch}` : '';
-          const msg = `Ветка ${run.branchName} слита в ${run.baseBranch}${shaPart} и отправлена на origin${checkoutPart}.`;
+          const msg = res.alreadyUpToDate
+            ? `Ветка ${run.branchName} уже слита в ${run.baseBranch} локально. ${MERGE_PUSH_NOTE}`
+            : `Ветка ${run.branchName} слита в ${run.baseBranch}${shaPart} локально${checkoutPart}. ${MERGE_PUSH_NOTE}`;
           setMergeNotice(msg);
           toast.success(msg);
-        } else {
-          const checkoutPart = res.checkedOutBaseBranch ? ` (текущая ветка теперь ${run.baseBranch})` : '';
-          const msg = `Слито локально в ${run.baseBranch}${checkoutPart}, но push не удался: ${res.pushError || 'проверьте доступ к origin'}`;
-          setError(msg);
-          toast.error(msg);
         }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
@@ -6806,7 +6773,7 @@ function HandoffRunCard() {
                           </Button>
                         )}
                         {canHandoffMerge && run.baseBranch && (
-                          <Hint text={`Слить ветку ${run.branchName} в ${run.baseBranch} и выполнить git push`}>
+                          <Hint text={`Слить ветку ${run.branchName} в ${run.baseBranch} локально. ${MERGE_PUSH_NOTE}`}>
                             <Button
                               type="button"
                               size="sm"
@@ -6903,7 +6870,7 @@ function HandoffRunCard() {
                   )}
                   <div className="flex flex-wrap items-center gap-1.5">
                     {canHandoffMerge && run.baseBranch && (
-                      <Hint text={`Слить ветку ${run.branchName} в ${run.baseBranch} и выполнить git push`}>
+                      <Hint text={`Слить ветку ${run.branchName} в ${run.baseBranch} локально. ${MERGE_PUSH_NOTE}`}>
                         <Button
                           type="button"
                           size="sm"

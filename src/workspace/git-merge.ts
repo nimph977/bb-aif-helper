@@ -10,6 +10,7 @@ export interface MergeToBaseInput {
   root: string;
   sourceBranch?: string;
   baseBranch: string;
+  /** Pushes `baseBranch` to origin only when explicitly `true`. */
   push?: boolean;
   expectedBaseWorktreePath?: string | null;
   expectedSourceSha?: string;
@@ -446,7 +447,7 @@ async function pushBaseBranch(
 /**
  * Safely merges `sourceBranch` (default: current branch of `root`) into `baseBranch`
  * without `--force`, handling both regular checkouts and linked worktrees where `baseBranch`
- * is checked out in another worktree. Optionally pushes `baseBranch` to `origin`.
+ * is checked out in another worktree. Pushes `baseBranch` to `origin` only on explicit `push: true`.
  */
 export async function inspectMergeTargets(
   input: InspectMergeTargetsInput,
@@ -520,7 +521,7 @@ export async function inspectMergeTargets(
 
 export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeToBaseResult> {
   const baseBranch = input.baseBranch.trim();
-  const shouldPush = input.push !== false;
+  const shouldPush = input.push === true;
 
   const info = await stat(input.root).catch(() => null);
   if (!info?.isDirectory()) {

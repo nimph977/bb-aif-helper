@@ -2173,7 +2173,7 @@ test('SidebarThreadStatusBadgeView renders pure non-interactive span badges and 
   }
 });
 
-test('HandoffRunCard offers 1-click Merge + Push to baseBranch on done and verified runs', async () => {
+test('HandoffRunCard offers 1-click local Merge to baseBranch without push on done and verified runs', async () => {
   const mergeCalls: any[] = [];
   const run = makeRun({
     status: 'verified',
@@ -2191,7 +2191,7 @@ test('HandoffRunCard offers 1-click Merge + Push to baseBranch on done and verif
         return {
           ok: true,
           merged: true,
-          pushed: true,
+          pushed: false,
           checkedOutBaseBranch: true,
           sourceBranch: 'feature/redesign',
           baseBranch: 'main',
@@ -2210,9 +2210,8 @@ test('HandoffRunCard offers 1-click Merge + Push to baseBranch on done and verif
       threadId: 'thr_merge_hoff',
       sourceBranch: 'feature/redesign',
       baseBranch: 'main',
-      push: true,
     });
-    await slot.findByText(/слита в main \(abcdef1\) и отправлена на origin · текущая ветка теперь main/i);
+    await slot.findByText(/слита в main \(abcdef1\) локально · текущая ветка теперь main\. На GitHub не отправляется: git push — отдельно, вручную/i);
     assertAllRpcCallsClean(slot);
   } finally {
     slot.lifecycle.unmount();
@@ -2285,38 +2284,38 @@ test('HandoffRunCard offers 1-click Merge + Push to baseBranch on done and verif
     }
   }
 
-  // When alreadyUpToDate=true and pushError is non-empty, HandoffRunCard must display the push error instead of success
-  const repushFailRun = makeRun({
+  // When alreadyUpToDate=true, HandoffRunCard reports the branch as merged locally only
+  const alreadyMergedRun = makeRun({
     status: 'verified',
-    branchName: 'feature/repush-fail',
+    branchName: 'feature/already-merged',
     baseBranch: 'main',
     aheadOfBase: 1,
     summary: 'Готово к слиянию.',
   });
-  const repushSlot = renderPanelSlot(runBanner, {}, {
+  const alreadyMergedSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: threadScope('thr_merge_hoff_repush_fail') },
-    rpc: baseComposerRpc(() => repushFailRun, () => makeMode({ mode: 'active' }), {
+    composer: { scope: threadScope('thr_merge_hoff_already_merged') },
+    rpc: baseComposerRpc(() => alreadyMergedRun, () => makeMode({ mode: 'active' }), {
       mergeToBase: () => ({
         ok: true,
         merged: false,
         pushed: false,
         alreadyUpToDate: true,
-        sourceBranch: 'feature/repush-fail',
+        sourceBranch: 'feature/already-merged',
         baseBranch: 'main',
         mergeCommitSha: 'abcdef1',
-        pushError: 'non-fast-forward',
+        pushError: null,
         error: null,
       }),
     }),
   });
   try {
-    const mergeBtn = await repushSlot.findByRole('button', { name: 'Слить в main' });
+    const mergeBtn = await alreadyMergedSlot.findByRole('button', { name: 'Слить в main' });
     fireEvent.click(mergeBtn);
-    await repushSlot.findByText(/push не удался: non-fast-forward/i);
-    assertAllRpcCallsClean(repushSlot);
+    await alreadyMergedSlot.findByText(/уже слита в main локально\. На GitHub не отправляется/i);
+    assertAllRpcCallsClean(alreadyMergedSlot);
   } finally {
-    repushSlot.lifecycle.unmount();
+    alreadyMergedSlot.lifecycle.unmount();
   }
 });
 
