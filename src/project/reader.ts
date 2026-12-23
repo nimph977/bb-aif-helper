@@ -12,6 +12,7 @@ import { BASIC_PLAN_ROOTS, usesBasicWorkflow, isCompletedPlan } from '../workflo
 import { planVerification } from '../plans/plan-verification.ts';
 import { planSettings, supportsAif222 } from './aif222.ts';
 import { markdownOutsideFences } from '../plans/markdown-fences.ts';
+import { AIF_DIR, locateAifPath, resolveTrustedAifDir, type TrustedAifDirs } from '../../lib/handoff-core/seam/trusted-aif-dir.ts';
 
 const exec = promisify(execFile);
 const MAX_FILE = 1024 * 1024;
@@ -96,11 +97,12 @@ export function lastGate(text: string, gate: string): { status: string; blocking
 
 export class Reader {
   readonly seen = new Map<string, string>();
-  constructor(readonly root: string) {}
+  constructor(readonly root: string, readonly trusted?: TrustedAifDirs) {}
   async resolve(rel: string): Promise<string> {
     rel = safeRelative(rel);
-    let current = this.root;
-    for (const part of rel.split('/')) {
+    const { base, segments } = locateAifPath(this.root, rel, this.trusted);
+    let current = base;
+    for (const part of segments) {
       current = path.join(current, part);
       try { if ((await fs.lstat(current)).isSymbolicLink()) throw new Error('Ссылка или junction в пути артефакта.'); }
       catch (e: any) { if (e.code !== 'ENOENT') throw e; }
@@ -841,9 +843,12 @@ async function fingerprintSnapshot(s: Snapshot, read: Reader, gitState: Awaited<
     if (others === null || index === null || /(?:^|\x00)160000 /.test(index)) throw new Error('Unknown inputs or submodules');
     const untracked = others.split('\0').filter(Boolean).sort();
     if (untracked.length > MAX_FILES) throw new Error('Too many untracked files');
-    const extra = new Reader(root);
+    const extra = new Reader(root, read.trusted);
     let bytes = 0;
     for (const filename of untracked) {
+      // Git reports an unignored link as one entry; the files read behind a trusted one are in `read.seen`.
+      const trustedDir = filename === AIF_DIR ? resolveTrustedAifDir(root, read.trusted) : null;
+      if (trustedDir) { extra.seen.set(filename, hash(trustedDir)); continue; }
       const absolute = await extra.resolve(filename);
       const stat = await fs.stat(absolute);
       bytes += stat.size;
@@ -901,7 +906,7 @@ async function collectMaintenance(s: Snapshot, read: Reader, paths: PlanLayout['
 export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
   const root = await fs.realpath(input.root);
   if (!(await fs.stat(root)).isDirectory()) throw new Error('Рабочая папка недоступна.');
-  const read = new Reader(root);
+  const read = new Reader(root, input.trustedAifDirs);
   const s: Snapshot = {
     schemaVersion: 'aif-chat/v1', collectedAt: new Date().toISOString(), fingerprint: '', inputsFingerprint: null, root, runtime: input.runtime, configured: false,
     profile: 'none', phase: input.phase, phaseSource: input.phase === 'unknown' ? 'Этап не указан; состояние файлов не доказывает активный вызов' : 'Этап указан агентом в карточке; выполнение проверяется BB',

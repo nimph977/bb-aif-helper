@@ -93,7 +93,7 @@ bb plugin run aif-chat status --json
 bb plugin run aif-chat check-updates --json
 ```
 
-The CLI uses the current BB thread; `--thread <id>` is available for an explicit read-only status target. `check-updates` queries the configured GitHub upstream only when requested. Settings: `bb plugin config aif-chat` (`sourceRepo`, `runtime`, `upstreamRepo`, `upstreamRef`, `enabled`). A blank upstreamRef checks the latest stable release.
+The CLI uses the current BB thread; `--thread <id>` is available for an explicit read-only status target. `check-updates` queries the configured GitHub upstream only when requested. Settings: `bb plugin config aif-chat` (`sourceRepo`, `runtime`, `upstreamRepo`, `upstreamRef`, `enabled`, `trustedAifDirs`). A blank upstreamRef checks the latest stable release.
 
 Treat phase as a declaration, not evidence. Read actual canonical task progress. PASS in a report is not proof of fresh verification. The plugin never edits tasks, generates gate evidence, installs AI Factory or dispatches background workers. Preserve source-of-truth ownership and the selected profile: upstream, AIFHub classic, OpenSpec or legacy ultra. Do not add this directive after a required final gate block or to an exact-handoff-only response.
 

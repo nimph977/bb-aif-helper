@@ -11,6 +11,7 @@ import {
   type AifProjectConfigHostResult,
   type AifProjectConfigPatch,
 } from './aif-config.ts';
+import { keepsAifLink, resolveTrustedAifDir, type TrustedAifDirs } from '../../lib/handoff-core/seam/trusted-aif-dir.ts';
 
 const exec = promisify(execFile);
 const CONFIG_REL = '.ai-factory/config.yaml';
@@ -48,11 +49,12 @@ async function gitExitCode(root: string, args: string[]): Promise<number | null>
   }
 }
 
-async function resolveSafeConfigPath(rawRoot: string): Promise<{ root: string; configPath: string }> {
+async function resolveSafeConfigPath(rawRoot: string, trusted?: TrustedAifDirs): Promise<{ root: string; configPath: string }> {
   const root = await realpath(rawRoot);
   const st = await stat(root);
   if (!st.isDirectory()) throw new Error('Рабочая папка недоступна.');
-  const aifDir = path.join(root, '.ai-factory');
+  const trustedDir = resolveTrustedAifDir(root, trusted);
+  const aifDir = trustedDir ?? path.join(root, '.ai-factory');
   const dirStat = await lstat(aifDir).catch(() => null);
   if (dirStat?.isSymbolicLink()) {
     throw new Error('Каталог .ai-factory является символической ссылкой.');
@@ -80,14 +82,15 @@ async function detectGitFileState(root: string): Promise<{ trackedInGit: boolean
 export interface WriteAifProjectConfigOptions {
   onlyIfUntouchedDefault?: boolean;
   expectedRawSha256?: string | null;
+  trustedAifDirs?: TrustedAifDirs;
 }
 
 function sha256Text(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-export async function readAifProjectConfigHost(rawRoot: string): Promise<AifProjectConfigHostResult> {
-  const { root, configPath } = await resolveSafeConfigPath(rawRoot);
+export async function readAifProjectConfigHost(rawRoot: string, trusted?: TrustedAifDirs): Promise<AifProjectConfigHostResult> {
+  const { root, configPath } = await resolveSafeConfigPath(rawRoot, trusted);
   const [metaStat, gitState] = await Promise.all([
     stat(path.join(root, '.ai-factory.json')).then(s => s.isFile(), () => false),
     detectGitFileState(root),
@@ -143,6 +146,10 @@ export async function writeAifProjectConfigHost(
   patch: AifProjectConfigPatch,
   options?: WriteAifProjectConfigOptions,
 ): Promise<AifProjectConfigHostResult> {
+  // The external folder may serve several checkouts: the editor of one of them only reads it.
+  if (keepsAifLink(rawRoot, options?.trustedAifDirs)) {
+    throw new Error('В этой рабочей копии .ai-factory — ссылка на внешнюю папку, плагин её настройки не меняет: измените config.yaml в самой внешней папке.');
+  }
   const { root, configPath } = await resolveSafeConfigPath(rawRoot);
   return serializeConfigWrite(configPath, async () => {
     const verified = await resolveSafeConfigPath(root);

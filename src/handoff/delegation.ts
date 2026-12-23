@@ -3,6 +3,7 @@ import { chmod, cp, lstat, mkdir, readFile, realpath, rename, rm, rmdir, stat, u
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { CHECKER_ROLES, RESEARCH_ROLES, modelSpec } from '../model.ts';
 import { insideWorktrees } from '../workspace/worktree.ts';
+import { keepsAifLink, type TrustedAifDirs } from '../../lib/handoff-core/seam/trusted-aif-dir.ts';
 import type { CheckerRole, DelegationChoice, DelegationRole, DelegationState, ResearchRole } from '../model.ts';
 export { CHECKER_ROLES, DELEGATION_ROLES, RESEARCH_ROLES, checkerToggleSchema, delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema, modelSpec } from '../model.ts';
 export type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState, ResearchRole } from '../model.ts';
@@ -184,11 +185,12 @@ export async function serialByRoot<T>(root: string, job: () => Promise<T>): Prom
   }
 }
 
-export function readDelegation(root: string, options?: { readOnly?: boolean }): Promise<DelegationState> {
+type ReadOptions = { readOnly?: boolean; trustedAifDirs?: TrustedAifDirs };
+export function readDelegation(root: string, options?: ReadOptions): Promise<DelegationState> {
   return serialByRoot(root, () => readDelegationNow(root, options));
 }
 
-async function readDelegationNow(root: string, options?: { readOnly?: boolean }): Promise<DelegationState> {
+async function readDelegationNow(root: string, options?: ReadOptions): Promise<DelegationState> {
   let research = selfSlots();
   try { research = parseResearch(await readText(join(root, RESEARCH_PATH))); } catch { /* unreadable context: research stays self */ }
   const checkers = selfCheckers();
@@ -199,7 +201,7 @@ async function readDelegationNow(root: string, options?: { readOnly?: boolean })
   // Best effort: a folder that cannot be written (read-only checkout, permissions) still answers the read.
   // A parallel worker's copy is left alone: its patch must carry the worker's edits, not a refreshed block.
   // When readOnly is true (e.g., an active Handoff Run on this checkout), never mutate `.ai-factory/` files.
-  const linkedError = !options?.readOnly && !insideWorktrees(root) ? await refreshBlocks(root, base.choice, research, checkers).catch(() => null) : null;
+  const linkedError = !options?.readOnly && !insideWorktrees(root) ? await refreshBlocks(root, base.choice, research, checkers, keepsAifLink(root, options?.trustedAifDirs)).catch(() => null) : null;
   return { ...base, ...(base.error ? {} : { error: linkedError }), ...research, ...checkers };
 }
 
@@ -208,19 +210,19 @@ async function readDelegationNow(root: string, options?: { readOnly?: boolean })
  * they would keep the old commands (for example `git apply --3way`) until the next save, so every read rewrites a
  * block that differs from what this version generates. Text outside the markers is never touched.
  */
-async function refreshBlocks(root: string, choice: DelegationChoice, research: ResearchSlots, checkers: CheckerSlots): Promise<string | null> {
+async function refreshBlocks(root: string, choice: DelegationChoice, research: ResearchSlots, checkers: CheckerSlots, keepLink: boolean): Promise<string | null> {
   const errors: (string | null)[] = [];
   if (choice.mode === 'bb') {
-    errors.push(await replaceBetweenMarkers(root, join(root, CONTEXT_PATH), contextBlock(choice), START, END));
-    if (choice.parallel) errors.push(await replaceBetweenMarkers(root, join(root, PLAN_CONTEXT_PATH), planRuleBlock(), PLAN_START, PLAN_END));
+    errors.push(await replaceBetweenMarkers(root, join(root, CONTEXT_PATH), contextBlock(choice), START, END, keepLink));
+    if (choice.parallel) errors.push(await replaceBetweenMarkers(root, join(root, PLAN_CONTEXT_PATH), planRuleBlock(), PLAN_START, PLAN_END, keepLink));
   }
   const researchText = researchBlock(research);
-  if (researchText) errors.push(await replaceBetweenMarkers(root, join(root, RESEARCH_PATH), researchText, RESEARCH_START, RESEARCH_END));
+  if (researchText) errors.push(await replaceBetweenMarkers(root, join(root, RESEARCH_PATH), researchText, RESEARCH_START, RESEARCH_END, keepLink));
   for (const role of CHECKER_ROLES) {
     const checkerChoice = checkers[role];
     if (checkerChoice.mode === 'bb') {
       const { path, start, end } = CHECKER_META[role];
-      errors.push(await replaceBetweenMarkers(root, join(root, path), checkerBlock(role, checkerChoice), start, end));
+      errors.push(await replaceBetweenMarkers(root, join(root, path), checkerBlock(role, checkerChoice), start, end, keepLink));
     }
   }
   return errors.find((e): e is string => !!e) ?? null;
@@ -285,7 +287,7 @@ async function detachLinkedDirs(root: string, file: string) {
  * A linked file or a file inside a linked folder is never modified or unlinked on read; if its block requires a removed
  * command, the returned message tells the panel which shared file needs to be updated.
  */
-async function replaceBetweenMarkers(root: string, file: string, block: string, start_: string, end_: string): Promise<string | null> {
+async function replaceBetweenMarkers(root: string, file: string, block: string, start_: string, end_: string, keepLink: boolean): Promise<string | null> {
   const linked = await isLinkedPath(root, file);
   const text = await readText(file);
   const start = text.indexOf(start_);
@@ -296,6 +298,7 @@ async function replaceBetweenMarkers(root: string, file: string, block: string, 
     if (current === block.trim()) return null;
     const removed = findRemovedCommand(current);
     const target = await realpath(file).catch(() => file);
+    if (!removed && keepLink) return `Инструкции в общем файле ${target} отличаются от инструкций для настроек этого проекта. Папка .ai-factory подключена ссылкой: обновите файл в самой внешней папке.`;
     if (!removed) return `Инструкции в общем файле ${target} отличаются от инструкций для настроек этого проекта. Проверьте параметры запуска исполнителей. Сохраните настройки, чтобы использовать локальные инструкции проекта.`;
     return `Общий файл ${target} содержит удалённую команду «${removed}»: обновите его.`;
   }
@@ -553,11 +556,16 @@ bb plugin run aif-chat spawn-checker --role ${role} --target '<label>' --brief '
 5. If \`spawn-checker\` fails (non-zero exit) or \`wait-worker\` returns \`failed\`, report the error and run \`/${meta.skill}\` yourself; do not repeat the same error. Use no \`node\` commands in this flow. In PowerShell the BB variables are \`$env:BB_PROJECT_ID\`, \`$env:BB_THREAD_ID\` and \`$env:BB_ENVIRONMENT_ID\`, not \`$BB_PROJECT_ID\`.`;
 }
 
-export function writeDelegation(root: string, choice: DelegationChoice, role: DelegationRole = 'implement'): Promise<DelegationState> {
-  return serialByRoot(root, () => writeDelegationNow(root, choice, role));
+export function writeDelegation(root: string, choice: DelegationChoice, role: DelegationRole = 'implement', trusted?: TrustedAifDirs): Promise<DelegationState> {
+  return serialByRoot(root, () => writeDelegationNow(root, choice, role, trusted));
 }
 
-async function saveContextFile(root: string, file: string, current: string, next: string) {
+async function saveContextFile(root: string, file: string, current: string, next: string, trusted: TrustedAifDirs) {
+  // The owner uses shared folders, so the link is there on purpose: neither replace the link with a copy nor write into it.
+  if (keepsAifLink(root, trusted)) {
+    if (next.trim() === current.trim()) return;
+    throw new Error('В этой рабочей копии .ai-factory — ссылка на внешнюю папку, плагин её skill-context не меняет: настройки исполнителей не сохранены. Измените skill-context в самой внешней папке.');
+  }
   if (next) {
     await detachLinkedDirs(root, file);
     await writeAtomic(file, next);
@@ -567,7 +575,8 @@ async function saveContextFile(root: string, file: string, current: string, next
   }
 }
 
-async function writeDelegationNow(root: string, choice: DelegationChoice, role: DelegationRole): Promise<DelegationState> {
+async function writeDelegationNow(root: string, choice: DelegationChoice, role: DelegationRole, trusted: TrustedAifDirs): Promise<DelegationState> {
+  const read = () => readDelegationNow(root, { trustedAifDirs: trusted });
   const config = await readConfig(root);
   if (!config) throw new Error('В проекте нет .ai-factory.json: сначала установите AI Factory.');
   if (isCheckerRole(role)) {
@@ -575,16 +584,16 @@ async function writeDelegationNow(root: string, choice: DelegationChoice, role: 
     const file = join(root, path);
     const text = await readText(file);
     const next = mergeContextBlock(text, choice.mode === 'bb' ? checkerBlock(role, stripParallel(choice)) : null, start, end);
-    await saveContextFile(root, file, text, next);
-    return readDelegationNow(root);
+    await saveContextFile(root, file, text, next, trusted);
+    return read();
   }
   if (role !== 'implement') {
     const file = join(root, RESEARCH_PATH);
     const text = await readText(file);
     const picked = choice.mode === 'bb' ? stripParallel(choice) : choice;
     const next = mergeContextBlock(text, researchBlock({ ...parseResearch(text), [role]: picked }), RESEARCH_START, RESEARCH_END);
-    await saveContextFile(root, file, text, next);
-    return readDelegationNow(root);
+    await saveContextFile(root, file, text, next, trusted);
+    return read();
   }
   const phases: Json = isObject(config.phases) ? { ...config.phases } : {};
   const agents: Json = isObject(config.dispatchAgents) ? { ...config.dispatchAgents } : {};
@@ -602,15 +611,15 @@ async function writeDelegationNow(root: string, choice: DelegationChoice, role: 
   let context = '';
   try { context = await readFile(contextFile, 'utf8'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
   const nextContext = mergeContextBlock(context, choice.mode === 'bb' ? contextBlock(choice) : null);
-  await saveContextFile(root, contextFile, context, nextContext);
+  await saveContextFile(root, contextFile, context, nextContext, trusted);
   const planFile = join(root, PLAN_CONTEXT_PATH);
   const planText = await readText(planFile);
   const nextPlan = mergeContextBlock(planText, choice.mode === 'bb' && choice.parallel ? planRuleBlock() : null, PLAN_START, PLAN_END);
-  await saveContextFile(root, planFile, planText, nextPlan);
+  await saveContextFile(root, planFile, planText, nextPlan, trusted);
   let removedLegacy = false;
-  try { await rm(join(root, '.ai-factory/bin/bb-aif-run.mjs')); removedLegacy = true; }
+  try { if (!keepsAifLink(root, trusted)) { await rm(join(root, '.ai-factory/bin/bb-aif-run.mjs')); removedLegacy = true; } }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
   await writeAtomic(join(root, '.ai-factory.json'), JSON.stringify(config, null, 2) + '\n');
-  const state = await readDelegationNow(root);
+  const state = await read();
   return removedLegacy ? { ...state, removedLegacy } : state;
 }

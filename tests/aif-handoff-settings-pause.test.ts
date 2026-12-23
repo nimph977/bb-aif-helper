@@ -1361,6 +1361,169 @@ test('handoffTaskEvent approve_done with commitOnApprove clears running state on
   }
 });
 
+const LINK_REFUSED = /config\.yaml по ней не прочитан.*trustedAifDirs/;
+
+/** Moves `.ai-factory` outside the checkout and leaves a link that nobody allowed. */
+async function replaceAifDirWithLink(root: string): Promise<void> {
+  const outside = `${root}-shared`;
+  await fs.rename(path.join(root, '.ai-factory'), outside);
+  await fs.symlink(outside, path.join(root, '.ai-factory'), process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+async function withLinkedWorkspace(
+  run: (h: Awaited<ReturnType<typeof createSettingsHarness>>, root: string) => Promise<void>,
+  options: { linkFirst: boolean },
+): Promise<void> {
+  const ws = await createTempWorkspace();
+  try {
+    await fs.writeFile(path.join(ws.root, '.gitignore'), '.ai-factory\n');
+    await fs.writeFile(path.join(ws.root, '.ai-factory', 'config.yaml'), 'git:\n  enabled: false\n');
+    await fs.mkdir(path.join(ws.root, 'docs'));
+    await fs.writeFile(path.join(ws.root, 'docs', 'plan.md'), '# Docs plan\n\n- [ ] Task 1\n');
+    for (const args of [['init', '-q', '-b', 'main'], ['add', '.'], ['-c', 'user.name=t', '-c', 'user.email=t@example.org', 'commit', '-qm', 'init', '--no-verify', '--no-gpg-sign']]) {
+      execFileSync('git', args, { cwd: ws.root, stdio: 'ignore' });
+    }
+    if (options.linkFirst) await replaceAifDirWithLink(ws.root);
+    const h = await createSettingsHarness({ root: ws.root });
+    try { await run(h, ws.root); } finally { await h.cleanup(); }
+  } finally {
+    await ws.cleanup();
+    await fs.rm(`${ws.root}-shared`, { recursive: true, force: true });
+  }
+}
+
+test('approve_done with a commit is refused when .ai-factory became a link that is not allowed', async () => {
+  await withLinkedWorkspace(async (h, root) => {
+    await h.rpc('setHandoffSettings', { projectId: h.projectId, scope: 'project', patch: { commitMode: 'commit_and_push' } });
+    const { id: taskId } = await startTaskInBridge(h);
+    forceTaskState(taskId, { status: 'done', branchName: null, autoQueueCommitStatus: null, updatedAt: new Date(Date.now() + 200).toISOString() });
+    await fs.writeFile(path.join(root, 'dirty.txt'), 'uncommitted\n');
+    await replaceAifDirWithLink(root);
+    const spawnedBefore = h.spawnedCalls.length;
+    const before = await h.rpc('handoffStatus', { threadId: h.threadId });
+    assert.equal(before.commit.defaultOnApprove, false, 'the config may forbid git, so a commit is not offered by default');
+
+    await h.rpc('handoffTaskEvent', { threadId: h.threadId, taskId, revision: before.revision, event: 'approve_done', comment: null, commitOnApprove: true });
+    await waitUntil(() => findTaskById(taskId)?.autoQueueCommitStatus === 'failed');
+    const settled = findTaskById(taskId)!;
+    assert.equal(settled.status, 'done');
+    assert.equal(settled.autoQueueCommitStatus, 'failed');
+    const after = await h.rpc('handoffStatus', { threadId: h.threadId });
+    assert.match(after.commit.error, LINK_REFUSED);
+    assert.equal(h.spawnedCalls.length, spawnedBefore, 'no commit agent');
+    assert.equal(execFileSync('git', ['rev-list', '--count', 'HEAD'], { cwd: root }).toString().trim(), '1');
+
+    // Approving without a commit needs no git settings and stays possible.
+    await h.rpc('handoffTaskEvent', { threadId: h.threadId, taskId, revision: after.revision, event: 'approve_done', comment: null, commitOnApprove: false });
+    assert.equal(findTaskById(taskId)?.status, 'verified');
+  }, { linkFirst: false });
+});
+
+test('a direct Handoff request behind a .ai-factory link that is not allowed shows the reason and creates no task', async () => {
+  await withLinkedWorkspace(async (h, root) => {
+    const view = await startTaskInBridge(h);
+    assert.equal(view.status, 'blocked_external');
+    assert.match(view.block.blockedReason, LINK_REFUSED);
+    assert.equal(h.spawnedCalls.length, 0);
+    const tasks = () => (h.bb.storage.database().prepare('SELECT COUNT(*) AS n FROM tasks').get() as { n: number }).n;
+    assert.equal(tasks(), 0);
+
+    // An adopted plan names the link too instead of a missing plan file.
+    const adopted = await startTaskInBridge(h, '@.ai-factory/plans/demo.md');
+    assert.match(adopted.block.blockedReason, LINK_REFUSED);
+    assert.equal(tasks(), 0);
+
+    // The next request works once the link is gone.
+    await fs.rm(path.join(root, '.ai-factory'));
+    await fs.rename(`${root}-shared`, path.join(root, '.ai-factory'));
+    const started = await startTaskInBridge(h, 'Implement demo feature again');
+    assert.ok(findTaskById(started.id));
+  }, { linkFirst: true });
+});
+
+test('launching an existing plan is refused before a thread is created when the .ai-factory link is not allowed', async () => {
+  await withLinkedWorkspace(async h => {
+    for (const planPath of ['docs/plan.md', '.ai-factory/plans/demo.md']) {
+      await assert.rejects(h.rpc('handoffLaunchPlan', { threadId: h.threadId, planPath, planKind: 'full' }), LINK_REFUSED, planPath);
+    }
+    assert.equal(h.spawnedCalls.length, 0);
+  }, { linkFirst: true });
+});
+
+test('Fast Fix is refused before its agent starts when the .ai-factory link is not allowed', async () => {
+  await withLinkedWorkspace(async (h, root) => {
+    const { id: taskId } = await startTaskInBridge(h);
+    forceTaskState(taskId, { status: 'plan_ready', autoMode: false, branchName: null, plan: '# Plan\n\n- [ ] Do it\n', updatedAt: new Date(Date.now() + 200).toISOString() });
+    await replaceAifDirWithLink(root);
+    const spawnedBefore = h.spawnedCalls.length;
+    const before = await h.rpc('handoffStatus', { threadId: h.threadId });
+    await assert.rejects(
+      h.rpc('handoffTaskEvent', { threadId: h.threadId, taskId, revision: before.revision, event: 'fast_fix', comment: 'Shorter', commitOnApprove: false }),
+      LINK_REFUSED,
+    );
+    assert.equal(h.spawnedCalls.length, spawnedBefore);
+  }, { linkFirst: false });
+});
+
+test('an explore interview behind a .ai-factory link that is not allowed ends with the reason instead of repeating silently', async () => {
+  await withLinkedWorkspace(async (h, root) => {
+    await h.rpc('setHandoffSettings', { projectId: h.projectId, scope: 'project', patch: { explore: true, grilling: true } });
+    await h.rpc('enableHandoff', { threadId: h.threadId, previous: null });
+    const scope = { kind: 'turn', turnId: 'turn_g1' };
+    const request = [
+      { seq: 1, type: 'client/turn/requested', scope, data: { requestId: 'req_g1', initiator: 'user', input: [{ type: 'text', text: 'Build auth', mentions: [] }] } },
+      { seq: 2, type: 'turn/input/accepted', scope, data: { clientRequestId: 'req_g1' } },
+    ];
+    h.setParentEvents(request);
+    assert.equal((await h.rpc('handoffStatus', { threadId: h.threadId })).status, 'grilling');
+    await replaceAifDirWithLink(root);
+    const brief = '```handoff-brief\n{"slug":"auth","goal":"Build auth","constraints":[],"criteria":["Auth works"],"outOfScope":[],"decisions":[],"references":[],"facts":[],"proposals":[],"unknowns":[],"research":null,"reconciliation":false}\n```';
+    h.setParentEvents([
+      ...request,
+      { seq: 3, type: 'item/completed', scope, data: { item: { type: 'agentMessage', text: brief } } },
+      { seq: 4, type: 'turn/completed', scope, data: { status: 'completed' } },
+    ]);
+    for (let i = 0; i < 2; i += 1) {
+      const status = await h.rpc('handoffStatus', { threadId: h.threadId });
+      assert.equal(status.status, 'blocked_external');
+      assert.match(status.block.blockedReason, LINK_REFUSED);
+    }
+    const db = h.bb.storage.database();
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM tasks').get() as { n: number }).n, 0);
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM aifh_thread_intake').get() as { n: number }).n, 1);
+    assert.equal(h.spawnedCalls.length, 0);
+  }, { linkFirst: false });
+});
+
+test('the recovery agent and the merge are refused with the reason when the .ai-factory link is not allowed', async () => {
+  await withLinkedWorkspace(async (h, root) => {
+    const { id: taskId } = await startTaskInBridge(h);
+    h.setDirtyFiles([{ path: 'src/app.ts', staged: false, unstaged: true, untracked: false }]);
+    forceTaskState(taskId, {
+      status: 'blocked_external',
+      blockedFromStatus: 'implementing',
+      blockedReason: 'Branch isolation failure (dirty_worktree): uncommitted changes present',
+      branchName: 'main',
+      updatedAt: new Date(Date.now() + 100).toISOString(),
+    });
+    await replaceAifDirWithLink(root);
+    const spawnedBefore = h.spawnedCalls.length;
+    const view = await h.rpc('handoffStatus', { threadId: h.threadId });
+    await assert.rejects(
+      h.rpc('handoffRecoveryFix', { threadId: h.threadId, taskId, revision: view.revision, fixKind: 'commit_dirty', targetPaths: ['src/app.ts'] }),
+      LINK_REFUSED,
+    );
+    assert.equal(h.spawnedCalls.length, spawnedBefore);
+
+    h.setDirtyFiles([]);
+    forceTaskState(taskId, { status: 'done', branchName: 'feature/task-x', autoQueueCommitStatus: null, paused: true });
+    const merge = await h.rpc('mergeToBase', { threadId: h.threadId, sourceBranch: 'feature/task-x', baseBranch: 'main', push: false });
+    assert.equal(merge.ok, false);
+    assert.match(merge.error, LINK_REFUSED);
+    assert.equal(h.hostCalls.some(call => call.method === 'mergeToBase'), false);
+  }, { linkFirst: false });
+});
+
 test('resolveThreadEnvironmentId prefers environment.id, falls back to environmentId and workEnvironmentIds[0], or returns null', () => {
   assert.equal(
     resolveThreadEnvironmentId({

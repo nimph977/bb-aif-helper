@@ -32,9 +32,17 @@ import {
   validateBranchName,
   workingTreeClean,
 } from "../shared/gitIsolation.js";
-import { getProjectConfig } from "../shared/projectConfig.js";
+import { clearProjectConfigCache, getProjectConfig } from "../shared/projectConfig.js";
 import { getCanonicalPlanPath } from "../shared/planFile.js";
 import { writeHandoffLog } from "./log-sink.js";
+import {
+  AIF_DIR,
+  assertAifConfigAllowed,
+  isRefusedAifLink,
+  isStrictlyInsideRoot,
+  locateAifPath,
+  type TrustedAifDirs,
+} from "./trusted-aif-dir.js";
 import type {
   DirtyFileEntry,
   HwaError,
@@ -152,14 +160,11 @@ function safeGetCurrentBranch(projectRoot: string): string | null {
   }
 }
 
-function isStrictlyInsideRoot(realRoot: string, realTarget: string): boolean {
-  const rel = relative(realRoot, realTarget);
-  if (!rel || rel === ".") return false;
-  if (rel === ".." || rel.startsWith(`..${sep}`)) return false;
-  return !isAbsolute(rel);
-}
-
-function resolveContainedPath(projectRoot: string, targetPath: string): string | null {
+function resolveContainedPath(
+  projectRoot: string,
+  targetPath: string,
+  trusted?: TrustedAifDirs,
+): string | null {
   assertAbsoluteProjectRoot(projectRoot);
   const realRoot = realpathSync(projectRoot);
   if (!statSync(realRoot).isDirectory()) {
@@ -167,6 +172,23 @@ function resolveContainedPath(projectRoot: string, targetPath: string): string |
   }
 
   const candidate = resolve(realRoot, targetPath);
+  // An absolute target may be spelled through a non-canonical projectRoot.
+  const viaInputRoot = relative(resolve(projectRoot), resolve(projectRoot, targetPath));
+  const relTarget = [viaInputRoot, relative(realRoot, candidate)].find(
+    (rel) => rel && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`),
+  );
+  const located = relTarget ? locateAifPath(realRoot, relTarget, trusted) : null;
+  if (located?.trusted) {
+    try {
+      assertNoSymlinkSegments(located.base, located.segments, targetPath, "any");
+      const target = realpathSync(resolve(located.base, ...located.segments));
+      return target === located.base || isStrictlyInsideRoot(located.base, target) ? target : null;
+    } catch {
+      return null;
+    }
+  }
+  // A link that was not allowed is refused wherever it points, inside the checkout too.
+  if (located?.segments[0] === AIF_DIR && isRefusedAifLink(realRoot, trusted)) return null;
   let realTarget: string;
   try {
     realTarget = realpathSync(candidate);
@@ -177,12 +199,12 @@ function resolveContainedPath(projectRoot: string, targetPath: string): string |
   return isStrictlyInsideRoot(realRoot, realTarget) ? realTarget : null;
 }
 
-function assertNoSymlinkSegmentsUnderRealRoot(
+function assertNoSymlinkSegments(
   realRoot: string,
-  relPath: string,
+  parts: readonly string[],
   rawCanonical: string,
+  leaf: "file" | "any" = "file",
 ): void {
-  const parts = relPath.split(/[\\/]+/);
   let cur = realRoot;
   for (let i = 0; i < parts.length; i += 1) {
     const part = parts[i];
@@ -206,9 +228,32 @@ function assertNoSymlinkSegmentsUnderRealRoot(
     if (!isLast && !st.isDirectory()) {
       throw new Error(`Plan path ancestor is not a directory: ${rawCanonical}`);
     }
-    if (isLast && st.isDirectory()) {
+    if (isLast && leaf === "file" && st.isDirectory()) {
       throw new Error(`Plan path points to a directory: ${rawCanonical}`);
     }
+  }
+}
+
+const configSources = new Map<string, string | null>();
+
+/**
+ * Runs before every handoff-core call that reads the config. The core caches it by checkout and file time
+ * only, so when the link has moved to another project's folder the cached config must go.
+ */
+function checkAifConfig(projectRoot: string, trusted: TrustedAifDirs): void {
+  const source = assertAifConfigAllowed(projectRoot, trusted);
+  if (configSources.get(projectRoot) === source) return;
+  clearProjectConfigCache(projectRoot);
+  configSources.set(projectRoot, source);
+}
+
+/** The same check for the coordinator's yes/no questions, which must not fail: see their handlers. */
+function mayReadAifConfig(projectRoot: string, trusted: TrustedAifDirs): boolean {
+  try {
+    checkAifConfig(projectRoot, trusted);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -216,7 +261,8 @@ function resolveContainedCanonicalPlanTarget(input: {
   projectRoot: string;
   isFix: boolean;
   planPath?: string | null;
-}): { canonicalPath: string; realRoot: string; relFromRoot: string; realTargetPath: string } {
+  trustedAifDirs?: TrustedAifDirs;
+}): { canonicalPath: string; realTargetPath: string } {
   assertAbsoluteProjectRoot(input.projectRoot);
   if (input.planPath?.includes("\0")) {
     throw new Error("Plan path must not contain NUL bytes");
@@ -225,6 +271,8 @@ function resolveContainedCanonicalPlanTarget(input: {
   if (!statSync(realRoot).isDirectory()) {
     throw new Error(`projectRoot must be an existing directory: ${input.projectRoot}`);
   }
+
+  checkAifConfig(input.projectRoot, input.trustedAifDirs);
 
   const resolvedInputRoot = resolve(input.projectRoot);
   const canonicalPath = getCanonicalPlanPath({
@@ -247,13 +295,29 @@ function resolveContainedCanonicalPlanTarget(input: {
     throw new Error(`Plan path escapes projectRoot: ${canonicalPath}`);
   }
 
-  const realTargetPath = resolve(realRoot, relFromRoot);
-  if (!isStrictlyInsideRoot(realRoot, realTargetPath)) {
+  const { base, segments, trusted } = locateAifPath(realRoot, relFromRoot, input.trustedAifDirs);
+  const realTargetPath = trusted ? resolve(base, ...segments) : resolve(realRoot, relFromRoot);
+  if (!isStrictlyInsideRoot(base, realTargetPath)) {
     throw new Error(`Plan path escapes projectRoot: ${canonicalPath}`);
   }
 
-  assertNoSymlinkSegmentsUnderRealRoot(realRoot, relFromRoot, canonicalPath);
-  return { canonicalPath, realRoot, relFromRoot, realTargetPath };
+  assertNoSymlinkSegments(base, segments, canonicalPath);
+  if (trusted) assertSharedPlanFile(input.projectRoot, relFromRoot, canonicalPath);
+  return { canonicalPath, realTargetPath };
+}
+
+/** The external folder may serve several checkouts: Handoff may only touch plan files there. */
+function assertSharedPlanFile(projectRoot: string, relFromRoot: string, canonicalPath: string): void {
+  const { paths } = getProjectConfig(projectRoot);
+  const root = resolve(projectRoot);
+  const rel = (value: string) => relative(root, resolve(root, value));
+  const isPlan =
+    [paths.plan, paths.fix_plan].some((file) => rel(file) === relFromRoot) ||
+    relFromRoot.startsWith(`${rel(paths.plans)}${sep}`);
+  const inSkillContext = relFromRoot.startsWith(`${rel(".ai-factory/skill-context")}${sep}`);
+  if (!isPlan || inSkillContext || !relFromRoot.toLowerCase().endsWith(".md")) {
+    throw new Error(`Only plan files may be used in a linked .ai-factory folder: ${canonicalPath}`);
+  }
 }
 
 function toHwaError(err: unknown): HwaError {
@@ -355,12 +419,18 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaProjectUsesSharedBranchIsolation: (input) =>
     runGuarded("hwaProjectUsesSharedBranchIsolation", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      // The coordinator asks this on every poll for every project, so an error here would stop the queues of
+      // the others. Without reading the config the answer is the careful one: run one task at a time. The
+      // stage itself is then refused before it touches git.
+      if (!mayReadAifConfig(input.projectRoot, input.trustedAifDirs)) return true;
       return projectUsesSharedBranchIsolation(input.projectRoot, input.gitOverride);
     }),
 
   hwaProjectSupportsTaskWorktrees: (input) =>
     runGuarded("hwaProjectSupportsTaskWorktrees", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      // As above: no task worktrees for a checkout whose config may not be read.
+      if (!mayReadAifConfig(input.projectRoot, input.trustedAifDirs)) return false;
       return projectSupportsTaskWorktrees(input.projectRoot, input.gitOverride);
     }),
 
@@ -388,6 +458,7 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaEnsureFeatureBranch: (input) =>
     runGuarded("hwaEnsureFeatureBranch", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      checkAifConfig(input.projectRoot, input.trustedAifDirs);
       const res = ensureFeatureBranch(input);
       return {
         action: res.action,
@@ -399,6 +470,7 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaRestorePersistedBranch: (input) =>
     runGuarded("hwaRestorePersistedBranch", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      checkAifConfig(input.projectRoot, input.trustedAifDirs);
       restorePersistedBranch(input);
       return null;
     }),
@@ -406,6 +478,7 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaEnsureTaskWorktree: (input) =>
     runGuarded("hwaEnsureTaskWorktree", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      checkAifConfig(input.projectRoot, input.trustedAifDirs);
       const res = ensureTaskWorktree(input);
       return {
         action: res.action,
@@ -424,6 +497,7 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaGetProjectConfig: (input) =>
     runGuarded("hwaGetProjectConfig", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
+      checkAifConfig(input.projectRoot, input.trustedAifDirs);
       const cfg = getProjectConfig(input.projectRoot);
       // AI Factory 2.22+ allows `workflow.plan_id_format: sequential`, which AI Factory itself
       // force-disables in Handoff mode (HANDOFF_BRANCH_PREPARED=1) in favor of `slug`.
@@ -471,14 +545,20 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
 
   hwaSyncPlanText: (input) =>
     runGuarded("hwaSyncPlanText", () => {
-      const { canonicalPath, realRoot, relFromRoot, realTargetPath } =
-        resolveContainedCanonicalPlanTarget(input);
+      const { canonicalPath, realTargetPath } = resolveContainedCanonicalPlanTarget(input);
+      // Resolve everything again, including the trusted link, so a swap in between aborts the write.
+      const assertSameTarget = () => {
+        if (resolveContainedCanonicalPlanTarget(input).realTargetPath !== realTargetPath) {
+          throw new Error(`Plan path changed during write: ${canonicalPath}`);
+        }
+      };
       mkdirSync(dirname(realTargetPath), { recursive: true });
-      assertNoSymlinkSegmentsUnderRealRoot(realRoot, relFromRoot, canonicalPath);
+      assertSameTarget();
       const normalized = (input.planText ?? "").trimEnd();
       const tmp = `${realTargetPath}.${process.pid}.${randomUUID()}.tmp`;
       try {
         writeFileSync(tmp, `${normalized}\n`, { encoding: "utf8", flag: "wx" });
+        assertSameTarget();
         renameSync(tmp, realTargetPath);
       } catch (err) {
         try {
@@ -493,14 +573,14 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
 
   hwaFileExists: (input) =>
     runGuarded("hwaFileExists", () => {
-      const realTarget = resolveContainedPath(input.projectRoot, input.targetPath);
+      const realTarget = resolveContainedPath(input.projectRoot, input.targetPath, input.trustedAifDirs);
       if (!realTarget) return false;
       return existsSync(realTarget);
     }),
 
   hwaReadTextFile: (input) =>
     runGuarded("hwaReadTextFile", () => {
-      const realTarget = resolveContainedPath(input.projectRoot, input.targetPath);
+      const realTarget = resolveContainedPath(input.projectRoot, input.targetPath, input.trustedAifDirs);
       if (!realTarget) return null;
       const st = statSync(realTarget);
       if (!st.isFile()) return null;

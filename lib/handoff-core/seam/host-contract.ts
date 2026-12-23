@@ -8,6 +8,9 @@ const defineRpcContract: typeof DefineRpcContract = (contract) => contract;
 const pathSchema = z.string().min(1).max(4096);
 const projectRootInputSchema = z.object({ projectRoot: pathSchema }).strict();
 
+/** Shared folders from the plugin settings: a `.ai-factory` link is accepted only if it leads strictly inside one of them. */
+export const trustedAifDirsSchema = z.array(pathSchema).max(100);
+
 export const hwaGitOverrideSchema = z
   .object({
     enabled: z.boolean().optional(),
@@ -202,6 +205,7 @@ export const hwaHostContract = defineRpcContract({
       .object({
         projectRoot: pathSchema,
         gitOverride: hwaGitOverrideSchema.optional(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.boolean()),
@@ -212,6 +216,7 @@ export const hwaHostContract = defineRpcContract({
       .object({
         projectRoot: pathSchema,
         gitOverride: hwaGitOverrideSchema.optional(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.boolean()),
@@ -256,6 +261,7 @@ export const hwaHostContract = defineRpcContract({
         explicitBranchName: z.string().nullable().optional(),
         switchOnly: z.boolean().optional(),
         gitOverride: hwaGitOverrideSchema.optional(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(hwaEnsureFeatureBranchResultSchema),
@@ -267,6 +273,7 @@ export const hwaHostContract = defineRpcContract({
         projectRoot: pathSchema,
         taskId: z.string(),
         persistedBranchName: z.string(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.null()),
@@ -281,6 +288,7 @@ export const hwaHostContract = defineRpcContract({
         explicitBranchName: z.string().nullable().optional(),
         explicitWorktreePath: z.string().nullable().optional(),
         gitOverride: hwaGitOverrideSchema.optional(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(hwaEnsureTaskWorktreeResultSchema),
@@ -298,7 +306,7 @@ export const hwaHostContract = defineRpcContract({
     experimental_retryable: true,
   },
   hwaGetProjectConfig: {
-    input: projectRootInputSchema,
+    input: projectRootInputSchema.extend({ trustedAifDirs: trustedAifDirsSchema.optional() }),
     output: hwaResultSchema(hwaProjectConfigSchema),
     experimental_retryable: true,
   },
@@ -308,6 +316,7 @@ export const hwaHostContract = defineRpcContract({
         projectRoot: pathSchema,
         isFix: z.boolean(),
         planPath: z.string().nullable().optional(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.string()),
@@ -320,6 +329,7 @@ export const hwaHostContract = defineRpcContract({
         isFix: z.boolean(),
         planPath: z.string().nullable().optional(),
         planText: z.string().nullable(),
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.string()),
@@ -330,6 +340,7 @@ export const hwaHostContract = defineRpcContract({
       .object({
         projectRoot: pathSchema,
         targetPath: pathSchema,
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.boolean()),
@@ -340,6 +351,7 @@ export const hwaHostContract = defineRpcContract({
       .object({
         projectRoot: pathSchema,
         targetPath: pathSchema,
+        trustedAifDirs: trustedAifDirsSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.string().nullable()),

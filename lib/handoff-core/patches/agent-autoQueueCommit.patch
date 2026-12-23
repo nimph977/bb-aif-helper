@@ -1,15 +1,16 @@
 --- a/packages/agent/src/autoQueueCommit.ts
 +++ b/lib/handoff-core/agent/autoQueueCommit.ts
-@@ -12,6 +12,8 @@
+@@ -12,6 +12,9 @@
  } from "@aif/shared";
  import { executeSubagentQuery } from "./subagentQuery.js";
  import { StageManualBlockError } from "./stageErrorHandler.js";
 +import { notifyTaskBroadcast } from "./notifier.js";
++import { getProjectConfigRefusal } from "../seam/host-config.js";
 +import { resolveGitOverride } from "../seam/settings-overlay.js";
  
  const log = logger("auto-queue-commit");
  const PROJECT_SCOPE_APPEND =
-@@ -42,6 +44,7 @@
+@@ -42,6 +45,7 @@
        ? `[${completedAt}] [auto-queue-commit] Commit verified: ${outcome.commitSha}`
        : `[${completedAt}] [auto-queue-commit] ${outcome.status}`,
    );
@@ -17,7 +18,7 @@
    log.info(
      { taskId, status: outcome.status, commitSha: outcome.commitSha },
      "Auto-queue commit gate completed",
-@@ -58,18 +61,19 @@
+@@ -58,18 +62,19 @@
      updatedAt: failedAt,
    });
    appendTaskActivityLog(taskId, `[${failedAt}] [auto-queue-commit] Failed: ${reason}`);
@@ -40,7 +41,7 @@
  }
  
  function reconcileCleanTree(input: {
-@@ -91,12 +95,25 @@
+@@ -91,12 +96,25 @@
  export async function ensureAutoQueueTaskCommit(input: {
    taskId: string;
    projectRoot: string;
@@ -66,10 +67,15 @@
      log.debug(
        { taskId: task.id, executionOwner: task.executionOwner },
        "Auto-queue commit skipped for human-owned task",
-@@ -114,39 +131,57 @@
+@@ -114,39 +132,62 @@
      return { status: task.autoQueueCommitStatus, commitSha: null };
    }
  
++  // Without the config the git settings are unknown: it may forbid commits, so do not guess.
++  const configRefusal = await getProjectConfigRefusal(input.projectRoot);
++  throwIfAborted();
++  if (configRefusal) throw new StageManualBlockError(configRefusal);
++
 +  const gitOverride = await resolveGitOverride({
 +    taskId: task.id,
 +    projectRoot: input.projectRoot,
@@ -132,7 +138,7 @@
    log.info(
      {
        taskId: task.id,
-@@ -173,8 +208,10 @@
+@@ -173,8 +214,10 @@
      autoQueueCommitError: null,
      updatedAt: new Date().toISOString(),
    });
@@ -144,7 +150,7 @@
    const workflowSpec = createRuntimeWorkflowSpec({
      workflowKind: "commit",
      prompt,
-@@ -187,6 +224,14 @@
+@@ -187,6 +230,14 @@
    try {
      const executionBoundaryTask = findTaskById(task.id);
      if (!executionBoundaryTask || executionBoundaryTask.executionOwner !== "ai") {
@@ -159,7 +165,7 @@
        log.warn(
          {
            taskId: task.id,
-@@ -212,11 +257,13 @@
+@@ -212,11 +263,13 @@
    } catch (err) {
      runtimeError = err;
    }
@@ -174,7 +180,7 @@
        return blockForCommitFailure(
          task.id,
          "Auto-queue commit changed the task branch. Restore the task branch and retry.",
-@@ -224,12 +271,17 @@
+@@ -224,12 +277,17 @@
        );
      }
    }

@@ -16,6 +16,7 @@ import { blockedByGate } from './checks/gate.ts';
 import { attachChatChecks, hasBlockingGateForTarget, readChatChecks, resolveObservedReplyGateCheck, scopeRowsToActiveCheckout, type ChatCheck, type HistoryRow } from './checks/check-history.ts';
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './checks/check-actions.ts';
 import { SnapshotCache } from './project/snapshot-cache.ts';
+import { parseTrustedAifDirs, withTrustedAifDirs } from './project/trusted-aif-setting.ts';
 import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, folderScopeKey, normalizeScopePath, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './workflow/aif-mode.ts';
 import { versionSampleFresh } from './project/versions.ts';
 import { DECISIONS_URL, chipContext, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringErrorMessage, scoringKey } from './chat/chip-scoring.ts';
@@ -76,7 +77,8 @@ import {
   listManualReviewWaitingTasks,
   markHandoffLinkImported,
   overlayDelegationPendingSync,
-  projectConfigToHandoffLayer,
+  isProjectConfigRefusedResult,
+  projectConfigResultToHandoffLayer,
   projectConfigToInheritedGit,
   promotePreTaskProfile,
   readPendingDelegationSync,
@@ -285,8 +287,19 @@ export default async function plugin(bb: BbPluginApi) {
     upstreamRef: { type: 'string', label: 'Upstream ref (пусто — последний стабильный release)', default: '', experimental_schema: z.string().max(200) },
     decisionsKey: { type: 'string', label: 'Ключ Gemini Decisions (ручной ввод)', secret: true, default: '' },
     systemOneCredential: { type: 'string', label: 'Подключение System One (из раздела «Оценка кнопок»)', secret: true, default: '' },
+    trustedAifDirs: { type: 'string', label: 'Общие папки для ссылок .ai-factory (абсолютный путь, по одному на строку)', experimental_multiline: true, default: '',
+      experimental_schema: z.string().max(100_000).superRefine((value, ctx) => {
+        const { error } = parseTrustedAifDirs(value);
+        if (error) ctx.addIssue({ code: 'custom', message: error });
+      }) },
   });
-  const host = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals });
+  let trustedAifDirs: string[] = [];
+  const applyTrustedAifDirs = (raw: string) => {
+    const { dirs, error } = parseTrustedAifDirs(raw);
+    if (error) bb.log.warn(`aif-chat: trustedAifDirs ignored, no linked .ai-factory folder is allowed: ${error}`);
+    trustedAifDirs = dirs;
+  };
+  const host = withTrustedAifDirs(bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals }), () => trustedAifDirs);
   registerWorktreeProvider(bb, host);
   const watchers = new Map<string, Set<string>>();
   const threadEnvironments = new Map<string, string | null>();
@@ -943,9 +956,12 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
   }
-  let enabled = (await settings.get()).enabled;
+  const initialSettings = await settings.get();
+  let enabled = initialSettings.enabled;
+  applyTrustedAifDirs(initialSettings.trustedAifDirs);
   settings.onChange(next => {
     enabled = next.enabled;
+    applyTrustedAifDirs(next.trustedAifDirs);
     const ids = new Set<string>();
     for (const listeners of watchers.values()) for (const id of listeners) ids.add(id);
     bb.rpc.experimental_invalidate(['system-instructions', ...[...ids].map(threadTag)]);
@@ -1882,7 +1898,9 @@ export default async function plugin(bb: BbPluginApi) {
     const target = newTask ? '' : input.target || selection?.target || '';
     const phase = input.phase === 'unknown' ? selection?.phase ?? input.phase : input.phase;
     const runtime = resolveCollectRuntime(config, thread.providerId);
-    const key = JSON.stringify(['status/v1', environment.id, environment.path, environment.hostId, target, runtime, config.sourceRepo, config.upstreamRepo, config.upstreamRef, newTask]);
+    const key = JSON.stringify(['status/v1', environment.id, environment.path, environment.hostId, target, runtime, config.sourceRepo, config.upstreamRepo, config.upstreamRef, newTask,
+      // A snapshot read through a link must not outlive the permission for it.
+      ...(config.trustedAifDirs ? [config.trustedAifDirs] : [])]);
     const versionKey = JSON.stringify([environment.id, environment.path, environment.hostId, runtime, config.sourceRepo]);
     const remoteKey = `upstream:${environment.hostId}:${config.upstreamRepo}:${config.upstreamRef}`;
     if (versionScopes.size > 100) versionScopes.clear();
@@ -3733,6 +3751,8 @@ export default async function plugin(bb: BbPluginApi) {
     delegation: DelegationState | null;
     projectConfigLayer: HandoffProfile | null;
     projectConfigUnavailable: boolean;
+    /** Set when the host refused to read the config behind a `.ai-factory` link that is not allowed. */
+    projectConfigRefusal: string | null;
     inheritedVerify: 'normal' | 'strict' | 'lenient';
     inheritedGit: ProjectGit;
     effective: HandoffSettings;
@@ -3759,6 +3779,7 @@ export default async function plugin(bb: BbPluginApi) {
         delegation: null,
         projectConfigLayer: null,
         projectConfigUnavailable: false,
+        projectConfigRefusal: null,
         inheritedVerify: 'normal',
         inheritedGit: DEFAULT_PROJECT_GIT,
         effective,
@@ -3783,6 +3804,7 @@ export default async function plugin(bb: BbPluginApi) {
     let delegation: DelegationState | null = null;
     let projectConfigLayer: HandoffProfile | null = null;
     let projectConfigUnavailable = false;
+    let projectConfigRefusal: string | null = null;
     let inheritedVerify: 'normal' | 'strict' | 'lenient' = 'normal';
     let inheritedGit: ProjectGit = DEFAULT_PROJECT_GIT;
 
@@ -3794,12 +3816,13 @@ export default async function plugin(bb: BbPluginApi) {
       if (rawDel) {
         delegation = overlayDelegationPendingSync(rawDel, await readEffectivePendingDelegationSync(scoped.workspace.hostId, scoped.workspace.path));
       }
+      projectConfigLayer = projectConfigResultToHandoffLayer(cfgRes);
       if (cfgRes?.ok) {
-        projectConfigLayer = projectConfigToHandoffLayer(cfgRes.value);
         inheritedVerify = cfgRes.value.workflow.verify_mode;
         inheritedGit = projectConfigToInheritedGit(cfgRes.value);
       } else {
         projectConfigUnavailable = true;
+        if (cfgRes && isProjectConfigRefusedResult(cfgRes)) projectConfigRefusal = cfgRes.error.message;
       }
     }
 
@@ -3878,6 +3901,7 @@ export default async function plugin(bb: BbPluginApi) {
       delegation,
       projectConfigLayer,
       projectConfigUnavailable,
+      projectConfigRefusal,
       inheritedVerify,
       inheritedGit,
       effective,
@@ -4230,7 +4254,7 @@ export default async function plugin(bb: BbPluginApi) {
       const cfgRes = rootPath && hostId
         ? await host.call('hwaGetProjectConfig', { projectRoot: rootPath }, { hostId }).catch(() => null)
         : null;
-      const projectConfigLayer = cfgRes?.ok ? projectConfigToHandoffLayer(cfgRes.value) : null;
+      const projectConfigLayer = projectConfigResultToHandoffLayer(cfgRes);
 
       const effective = resolveEffectiveSettings({
         global: globalProfile,
@@ -4320,7 +4344,7 @@ export default async function plugin(bb: BbPluginApi) {
       const cfgRes = rootPath && hostId
         ? await host.call('hwaGetProjectConfig', { projectRoot: rootPath }, { hostId }).catch(() => null)
         : null;
-      const projectConfigLayer = cfgRes?.ok ? projectConfigToHandoffLayer(cfgRes.value) : null;
+      const projectConfigLayer = projectConfigResultToHandoffLayer(cfgRes);
 
       const { seed, parentProviderId } = await resolveSeedForThreadOrProject(parentThreadId, bbProjectId || null);
 
@@ -5421,7 +5445,8 @@ export default async function plugin(bb: BbPluginApi) {
         }
         if (!bundle.workspace || bundle.projectConfigUnavailable) {
           return rejectMerge(
-            'Не удалось прочитать конфигурацию проекта (.ai-factory/config.yaml) для определения базовой ветки. Повторите слияние позже.',
+            bundle.projectConfigRefusal ??
+              'Не удалось прочитать конфигурацию проекта (.ai-factory/config.yaml) для определения базовой ветки. Повторите слияние позже.',
             '',
             '',
             'handoff_project_config_unavailable',
@@ -5593,7 +5618,8 @@ export default async function plugin(bb: BbPluginApi) {
           ) {
             await persistHandoffEventHistoryBestEffort();
             return rejectMerge(
-              'Настройки проекта Handoff стали недоступны или изменились во время проверки. Обновите состояние и повторите слияние.',
+              lockedBundle.projectConfigRefusal ??
+                'Настройки проекта Handoff стали недоступны или изменились во время проверки. Обновите состояние и повторите слияние.',
               authoritativeSource,
               authoritativeBase,
               'handoff_checkout_changed',
@@ -7490,6 +7516,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       const bridgeView = handoffCore.threadBridge.view(input.threadId);
       const bundle = await readHandoffSettingsBundle({ threadId: input.threadId, scope: 'task' });
+      if (bundle.projectConfigRefusal) throw new Error(bundle.projectConfigRefusal);
       const calls = listCallsForTask(db, task.id);
       const block = await buildHandoffBlockInfo({
         task,
@@ -7897,6 +7924,13 @@ export default async function plugin(bb: BbPluginApi) {
           throw new Error(`Этот план уже выполняется в другом чате (${elsewhereHit.title ?? elsewhereHit.threadId}). Дождитесь завершения или откройте тот чат.`);
         }
 
+        // Best-effort project config read; defaults stay safe. A refused `.ai-factory` link stops the launch
+        // here, before a thread is created: its plan would otherwise look like a missing file.
+        const cfgRes = await host
+          .call('hwaGetProjectConfig', { projectRoot: rootPath }, { hostId: environment.hostId })
+          .catch(() => null);
+        if (cfgRes && isProjectConfigRefusedResult(cfgRes)) throw new Error(cfgRes.error.message);
+
         const readRes = await host.call(
           'hwaReadTextFile',
           { projectRoot: rootPath, targetPath: cleanPlanPath },
@@ -7910,21 +7944,8 @@ export default async function plugin(bb: BbPluginApi) {
           throw new Error(`Файл плана «${cleanPlanPath}» не найден или пуст.`);
         }
 
-        let baseBranch = 'main';
-        let fixPlanPath = '.ai-factory/FIX_PLAN.md';
-        try {
-          const cfgRes = await host.call(
-            'hwaGetProjectConfig',
-            { projectRoot: rootPath },
-            { hostId: environment.hostId },
-          );
-          if (cfgRes.ok) {
-            baseBranch = cfgRes.value.git.base_branch || 'main';
-            fixPlanPath = cfgRes.value.paths.fix_plan || '.ai-factory/FIX_PLAN.md';
-          }
-        } catch {
-          // Best-effort project config read; defaults stay safe.
-        }
+        const baseBranch = (cfgRes?.ok && cfgRes.value.git.base_branch) || 'main';
+        const fixPlanPath = (cfgRes?.ok && cfgRes.value.paths.fix_plan) || '.ai-factory/FIX_PLAN.md';
 
         const isFix = input.planKind === 'fix' || cleanPlanPath === fixPlanPath;
         let branchName: string | null = null;

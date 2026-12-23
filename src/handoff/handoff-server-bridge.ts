@@ -40,7 +40,9 @@ import { createRuntimeWorkflowSpec } from '../../lib/handoff-core/runtime/workfl
 import { normalizeBindingRootKey, type PathFlavor } from '../../lib/handoff-core/seam/bindings.ts';
 import { listCallsForTask, type HandoffBlockInfo as RuntimeCallBlockInfo, type RuntimeCallRecord } from '../../lib/handoff-core/seam/call-journal.ts';
 import { assertCurrentBranch, getGitStatus } from '../../lib/handoff-core/seam/host-git.ts';
-import type { HwaProjectConfig } from '../../lib/handoff-core/seam/host-contract.ts';
+import { getProjectConfigRefusal } from '../../lib/handoff-core/seam/host-config.ts';
+import type { HwaProjectConfig, HwaResult } from '../../lib/handoff-core/seam/host-contract.ts';
+import { AIF_CONFIG_REFUSED } from '../../lib/handoff-core/seam/trusted-aif-dir.ts';
 import type { HandoffThreadBridgeView } from '../../lib/handoff-core/seam/thread-bridge.ts';
 import { looksLikeFullPlanUpdate } from '../../lib/handoff-core/shared/attachments.ts';
 import { resolveTaskPermissions } from '../../lib/handoff-core/shared/stateMachine.ts';
@@ -1330,6 +1332,19 @@ export function projectConfigToHandoffLayer(cfg: HwaProjectConfig | null | undef
   return out;
 }
 
+export function isProjectConfigRefusedResult(res: HwaResult<HwaProjectConfig>): res is Extract<HwaResult<HwaProjectConfig>, { ok: false }> {
+  return !res.ok && res.error.type === 'error' && res.error.name === AIF_CONFIG_REFUSED;
+}
+
+/**
+ * The project layer from a host answer. A config the host refused to read may forbid git, so git is off
+ * unless the owner's own settings turn it on; after any other failure the defaults apply as before.
+ */
+export function projectConfigResultToHandoffLayer(res: HwaResult<HwaProjectConfig> | null | undefined): HandoffProfile | null {
+  if (res?.ok) return projectConfigToHandoffLayer(res.value);
+  return res && isProjectConfigRefusedResult(res) ? { git: false } : null;
+}
+
 export function projectConfigToInheritedGit(cfg: HwaProjectConfig | null | undefined): ProjectGit {
   if (!cfg) return DEFAULT_PROJECT_GIT;
   return {
@@ -2345,6 +2360,8 @@ export async function runNativeFastFix(input: {
 }): Promise<void> {
   const { task, projectRoot, comment, beforeExecute, afterExecute, runGuardedPersist } = input;
   const executionRoot = task.worktreePath ?? projectRoot;
+  const configRefusal = await getProjectConfigRefusal(executionRoot);
+  if (configRefusal) throw new Error(configRefusal);
   if (task.branchName && !task.isFix) {
     await assertCurrentBranch(executionRoot, task.branchName);
   }
