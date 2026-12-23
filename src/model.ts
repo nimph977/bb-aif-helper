@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { dirtyFileEntrySchema, type DirtyFileEntry } from '../lib/handoff-core/seam/host-contract.ts';
+import { dirtyFileEntrySchema, trustedAifDirsSchema, type DirtyFileEntry } from '../lib/handoff-core/seam/host-contract.ts';
 import { TASK_STATUSES } from '../lib/handoff-core/shared/types.ts';
 
 export { dirtyFileEntrySchema, type DirtyFileEntry };
@@ -105,6 +105,7 @@ export const hostInputSchema = z.object({ root: z.string().min(1).max(4096), tar
   providerSkills: z.array(z.string().max(100).regex(/^aif(?:-[a-z0-9]+)*$/)).max(120).optional(),
   upstreamRepo: z.string().regex(/^[\w.-]+\/[\w.-]+$/), upstreamRef: z.string().max(200),
   cachedVersions: z.object({ versions: snapshotSchema.shape.versions, checkedAt: z.string() }).nullable().default(null),
+  trustedAifDirs: trustedAifDirsSchema.optional(),
 }).strict();
 export type HostInput = z.input<typeof hostInputSchema>;
 export const suggestionRequestSchema = z.object({ threadId: z.string().min(1).max(200) }).strict();

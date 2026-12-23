@@ -422,6 +422,7 @@ bb plugin run aif-chat reset-dispatch
 | `sourceRepo` | пусто | Необязательный путь к локальному checkout исходников `ai-factory` на хосте. |
 | `upstreamRepo` | `lee-to/ai-factory` | GitHub `owner/repository` для проверки свежих релизов. |
 | `upstreamRef` | пусто | Конкретный Git ref или пусто для последнего стабильного релиза. |
+| `trustedAifDirs` | пусто | Общие папки, внутрь которых может вести ссылка `.ai-factory`, — по одному абсолютному пути на строку; без настройки ссылка отклоняется. [Подробнее](docs/reference.md#trustedaifdirs). |
 
 **Обновление самого плагина BB:**
 

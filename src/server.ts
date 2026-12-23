@@ -16,6 +16,7 @@ import { blockedByGate } from './checks/gate.ts';
 import { attachChatChecks, hasBlockingGateForTarget, readChatChecks, resolveObservedReplyGateCheck, scopeRowsToActiveCheckout, type ChatCheck, type HistoryRow } from './checks/check-history.ts';
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './checks/check-actions.ts';
 import { SnapshotCache } from './project/snapshot-cache.ts';
+import { parseTrustedAifDirs, withTrustedAifDirs } from './project/trusted-aif-setting.ts';
 import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, folderScopeKey, normalizeScopePath, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './workflow/aif-mode.ts';
 import { versionSampleFresh } from './project/versions.ts';
 import { DECISIONS_URL, chipContext, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringErrorMessage, scoringKey } from './chat/chip-scoring.ts';
@@ -285,8 +286,19 @@ export default async function plugin(bb: BbPluginApi) {
     upstreamRef: { type: 'string', label: 'Upstream ref (пусто — последний стабильный release)', default: '', experimental_schema: z.string().max(200) },
     decisionsKey: { type: 'string', label: 'Ключ Gemini Decisions (ручной ввод)', secret: true, default: '' },
     systemOneCredential: { type: 'string', label: 'Подключение System One (из раздела «Оценка кнопок»)', secret: true, default: '' },
+    trustedAifDirs: { type: 'string', label: 'Общие папки для ссылок .ai-factory (абсолютный путь, по одному на строку)', experimental_multiline: true, default: '',
+      experimental_schema: z.string().max(100_000).superRefine((value, ctx) => {
+        const { error } = parseTrustedAifDirs(value);
+        if (error) ctx.addIssue({ code: 'custom', message: error });
+      }) },
   });
-  const host = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals });
+  let trustedAifDirs: string[] = [];
+  const applyTrustedAifDirs = (raw: string) => {
+    const { dirs, error } = parseTrustedAifDirs(raw);
+    if (error) bb.log.warn(`aif-chat: trustedAifDirs ignored, no linked .ai-factory folder is allowed: ${error}`);
+    trustedAifDirs = dirs;
+  };
+  const host = withTrustedAifDirs(bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals }), () => trustedAifDirs);
   registerWorktreeProvider(bb, host);
   const watchers = new Map<string, Set<string>>();
   const threadEnvironments = new Map<string, string | null>();
@@ -943,9 +955,12 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
   }
-  let enabled = (await settings.get()).enabled;
+  const initialSettings = await settings.get();
+  let enabled = initialSettings.enabled;
+  applyTrustedAifDirs(initialSettings.trustedAifDirs);
   settings.onChange(next => {
     enabled = next.enabled;
+    applyTrustedAifDirs(next.trustedAifDirs);
     const ids = new Set<string>();
     for (const listeners of watchers.values()) for (const id of listeners) ids.add(id);
     bb.rpc.experimental_invalidate(['system-instructions', ...[...ids].map(threadTag)]);
@@ -1882,7 +1897,9 @@ export default async function plugin(bb: BbPluginApi) {
     const target = newTask ? '' : input.target || selection?.target || '';
     const phase = input.phase === 'unknown' ? selection?.phase ?? input.phase : input.phase;
     const runtime = resolveCollectRuntime(config, thread.providerId);
-    const key = JSON.stringify(['status/v1', environment.id, environment.path, environment.hostId, target, runtime, config.sourceRepo, config.upstreamRepo, config.upstreamRef, newTask]);
+    const key = JSON.stringify(['status/v1', environment.id, environment.path, environment.hostId, target, runtime, config.sourceRepo, config.upstreamRepo, config.upstreamRef, newTask,
+      // A snapshot read through a link must not outlive the permission for it.
+      ...(config.trustedAifDirs ? [config.trustedAifDirs] : [])]);
     const versionKey = JSON.stringify([environment.id, environment.path, environment.hostId, runtime, config.sourceRepo]);
     const remoteKey = `upstream:${environment.hostId}:${config.upstreamRepo}:${config.upstreamRef}`;
     if (versionScopes.size > 100) versionScopes.clear();

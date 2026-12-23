@@ -33,7 +33,7 @@ import { phaseSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema,
 import { SKIPPABLE_STEPS } from './workflow/readiness.ts';
 import { WORKFLOW_MODES } from './workflow/aif-mode.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './project/live-updates.ts';
-import { hwaHostContract } from '../lib/handoff-core/seam/host-contract.ts';
+import { hwaHostContract, trustedAifDirsSchema } from '../lib/handoff-core/seam/host-contract.ts';
 import { TASK_EVENTS } from '../lib/handoff-core/shared/types.ts';
 // The app bundle cannot import the server SDK at runtime; defineRpcContract is an identity helper.
 const defineRpcContract: typeof DefineRpcContract = contract => contract;
@@ -113,19 +113,20 @@ export const hostContract = defineRpcContract({
   },
   collect: { input: hostInputSchema, output: snapshotSchema, experimental_retryable: true },
   probeWorkspace: { input: rootInput, output: workspaceProbeSchema, experimental_retryable: true },
-  delegation: { input: z.object({ root: z.string().min(1).max(4096), readOnly: z.boolean().optional() }).strict(), output: delegationStateSchema, experimental_retryable: true },
-  setDelegation: { input: z.object({ root: z.string().min(1).max(4096), choice: delegationChoiceSchema, role: delegationRoleSchema.optional() }).strict(), output: delegationStateSchema },
-  readAifConfig: { input: rootInput, output: aifProjectConfigHostResultSchema, experimental_retryable: true },
+  delegation: { input: z.object({ root: z.string().min(1).max(4096), readOnly: z.boolean().optional(), trustedAifDirs: trustedAifDirsSchema.optional() }).strict(), output: delegationStateSchema, experimental_retryable: true },
+  setDelegation: { input: z.object({ root: z.string().min(1).max(4096), choice: delegationChoiceSchema, role: delegationRoleSchema.optional(), trustedAifDirs: trustedAifDirsSchema.optional() }).strict(), output: delegationStateSchema },
+  readAifConfig: { input: rootInput.extend({ trustedAifDirs: trustedAifDirsSchema.optional() }), output: aifProjectConfigHostResultSchema, experimental_retryable: true },
   writeAifConfig: {
     input: z.object({
       root: z.string().min(1).max(4096),
       patch: aifProjectConfigPatchSchema,
       onlyIfUntouchedDefault: z.boolean().optional(),
       expectedRawSha256: z.string().nullable().optional(),
+      trustedAifDirs: trustedAifDirsSchema.optional(),
     }).strict(),
     output: aifProjectConfigHostResultSchema,
   },
-  watch: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: z.object({ ok: z.literal(true) }) },
+  watch: { input: z.object({ root: z.string().min(1).max(4096), trustedAifDirs: trustedAifDirsSchema.optional() }).strict(), output: z.object({ ok: z.literal(true) }) },
   unwatch: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: z.object({ ok: z.literal(true) }) },
   savePlan: { input: z.object({ root: z.string().min(1).max(4096), threadId: z.string().regex(/^[\w-]{1,200}$/),
     seq: z.number().int().nonnegative(), hash: z.string().regex(/^[a-f0-9]{64}$/), text: z.string().min(1).max(96000) }).strict(),
