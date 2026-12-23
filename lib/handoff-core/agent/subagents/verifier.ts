@@ -6,7 +6,7 @@ import { logActivity } from "../hooks.js";
 import { StageManualBlockError } from "../stageErrorHandler.js";
 import { executeSubagentQuery } from "../subagentQuery.js";
 import { resolveVerifyMaxFixAttemptsOverride } from "../../seam/settings-overlay.js";
-import { clearVerifyClosure, openVerifyClosure } from "../../seam/verify-closure.js";
+import { clearVerifyClosure, openVerifyClosure, VERIFY_TEST_FIX_RULE } from "../../seam/verify-closure.js";
 
 const log = logger("verifier");
 
@@ -16,6 +16,7 @@ interface VerifyGateResult {
   blockers?: unknown[];
   suggestedCommand?: string;
   closure?: unknown;
+  tests?: unknown;
 }
 
 function extractVerifyGateResult(
@@ -59,6 +60,7 @@ function extractVerifyGateResult(
           ? suggested.command
           : undefined,
       closure: record.closure,
+      tests: record.tests,
     };
   } catch {
     return null;
@@ -220,7 +222,7 @@ HANDOFF_TASK_ID: ${taskId}
 Autonomous Handoff mode: true.
 Do not ask interactive questions or perform Handoff MCP sync.
 Fix now, then stop. Handoff will run a fresh verification separately.
-Use only the latest findings below; do not execute an unrelated existing fix plan.
+Use only the latest findings below; do not execute an unrelated existing fix plan.${closure ? `\n${VERIFY_TEST_FIX_RULE}` : ""}
 
 ${scopeConstraint}
 
