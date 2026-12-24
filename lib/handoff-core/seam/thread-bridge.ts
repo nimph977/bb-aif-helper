@@ -224,6 +224,8 @@ export interface ThreadBridgeDeps {
     | Promise<IntakeSettings | null>
     | IntakeSettings
     | null;
+  /** Whether a message from this BB thread may start an armed cycle. Without it only a human may. */
+  mayStartHandoff?: (senderThreadId: string) => boolean;
   serializeCheckoutMutation?: <T>(
     hostId: string,
     rootPath: string,
@@ -743,6 +745,12 @@ function extractVisibleTextAndAttachments(
     text: textParts.join("").trim(),
     attachments,
   };
+}
+
+/** BB puts this line above a message from another thread; left in, it hides `/aif-implement <plan>` and becomes the task title. */
+function stripThreadMessageHeader(text: string, senderThreadId: string | null | undefined): string {
+  const header = `[bb message from thread:${senderThreadId}]`;
+  return senderThreadId && text.startsWith(header) ? text.slice(header.length).trim() : text;
 }
 
 function hasAifPluginMention(
@@ -2854,12 +2862,18 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         const req = requestsById.get(currentId);
         if (!req) return null;
         if (!req.data.retryOfRequestId) {
-          const isHumanRoot =
-            req.data.initiator === "user" &&
-            !req.data.senderThreadId &&
+          const isPlainMessage =
             (!req.data.systemMessageKind || req.data.systemMessageKind === "unlabeled") &&
             req.seq > row!.activation_since_seq;
-          return isHumanRoot ? req : null;
+          const isHumanRoot = req.data.initiator === "user" && !req.data.senderThreadId;
+          // An allowed thread may only start the cycle: during the interview just its own starting
+          // request (a retry of it) counts, and the answers still come from a human.
+          const isAllowedThreadRoot =
+            req.data.initiator === "agent" &&
+            Boolean(req.data.senderThreadId && deps.mayStartHandoff?.(req.data.senderThreadId)) &&
+            (row!.state !== "grilling" ||
+              getActiveIntake(row!)?.rootRequestId === req.data.requestId);
+          return isPlainMessage && (isHumanRoot || isAllowedThreadRoot) ? req : null;
         }
         currentId = req.data.retryOfRequestId;
       }
@@ -2982,13 +2996,15 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           continue;
         }
 
-        const { text: visibleText, attachments } = extractVisibleTextAndAttachments(
+        const { text: rawText, attachments } = extractVisibleTextAndAttachments(
           rootReq.data.input,
         );
+        const visibleText = stripThreadMessageHeader(rawText, rootReq.data.senderThreadId);
         const classification = classifyPlanReference(visibleText);
 
         writeHandoffLog("debug", LOG_PREFIX, "Classified owner intake request", {
           threadId,
+          senderThreadId: rootReq.data.senderThreadId ?? null,
           rootRequestId,
           acceptedRequestId: ev.data.clientRequestId,
           classification: classification.kind,

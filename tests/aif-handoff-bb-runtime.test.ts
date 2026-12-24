@@ -7175,3 +7175,161 @@ test("pollOnce does not deadlock when AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED 
   const reconcileSummary = await withTimeout(engine.reconcileNow(), "reconcileNow");
   assert.equal(reconcileSummary.checked, 0);
 });
+
+// ===========================================================================
+// Start by a message from an allowed thread (`mayStartHandoff`)
+// ===========================================================================
+
+const CHIEF = "thr_chief";
+const chiefText = (text: string, from = CHIEF) => `[bb message from thread:${from}]\n\n${text}`;
+
+function setupStartBridge(t: test.TestContext, allowed?: readonly string[]) {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const events = new Map<string, ThreadEventRow[]>();
+  const bridge = createHandoffThreadBridge({
+    sqlite,
+    ...(allowed ? { mayStartHandoff: (id: string) => allowed.includes(id) } : {}),
+    sdk: {
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({ id: threadId, projectId: "bb_proj_1", environmentId: "env_1", status: "idle" }),
+        list: async () => [],
+        stop: async () => stopOk(),
+        events: { list: async (args) => queryMockEvents(events.get(args.threadId) ?? [], args) },
+        queuedMessages: { list: async () => [] },
+      },
+      environments: {
+        get: async () =>
+          ({ id: "env_1", projectId: "bb_proj_1", hostId: "host_1", path: tmpRoot, status: "ready", lifecycle: { phase: "active" } }) as never,
+      },
+    },
+  });
+  const arm = (threadId: string, explore = false) =>
+    bridge.enable({ threadId, projectId: "bb_proj_1", environmentId: "env_1", hostId: "host_1", rootPath: tmpRoot, explore });
+  const push = (threadId: string, ...rows: ThreadEventRow[]) => events.set(threadId, [...(events.get(threadId) ?? []), ...rows]);
+  return { sqlite, tmpRoot, bridge, arm, push };
+}
+
+test("Start by thread: only a plain message from an allowed thread or a human starts an armed cycle", async (t) => {
+  type Req = Omit<Parameters<typeof evRequested>[2], "requestId">;
+  const agent = (from: string): Req => ({ initiator: "agent", senderThreadId: from, source: "tell", text: chiefText("Build auth", from) });
+  const human: Req = { initiator: "user", senderThreadId: null, source: "tell", text: "Build auth" };
+  const cases: Array<[string, readonly string[] | undefined, Req, boolean]> = [
+    ["allowed thread", [CHIEF], agent(CHIEF), true],
+    ["second thread of the list", ["thr_other", CHIEF], agent(CHIEF), true],
+    ["thread outside the list", [CHIEF], agent("thr_stranger"), false],
+    ["stranger who writes the header of an allowed thread", [CHIEF], { ...agent("thr_stranger"), text: chiefText("Build auth") }, false],
+    ["empty list", [], agent(CHIEF), false],
+    ["no list at all", undefined, agent(CHIEF), false],
+    ["system notice about an allowed thread", [CHIEF], { ...agent(CHIEF), initiator: "system", systemMessageKind: "child-completed" }, false],
+    ["agent message without a sender", [CHIEF], { ...agent(CHIEF), senderThreadId: null }, false],
+    ["human, empty list", [], human, true],
+    ["human next to a list", [CHIEF], human, true],
+  ];
+  for (const [index, [name, allowed, req, starts]] of cases.entries()) {
+    await t.test(name, async (st) => {
+      const env = setupStartBridge(st, allowed);
+      const threadId = `thr_start_${index}`;
+      await env.arm(threadId);
+      env.push(threadId, evRequested(threadId, 1, { requestId: "req_1", ...req }), evAccepted(threadId, 2, "req_1", "turn_1"));
+      const view = await env.bridge.ensureIntake(threadId);
+      assert.equal(Boolean(view.taskId), starts);
+      assert.equal(view.mode, starts ? "active" : "armed");
+      if (!starts) return;
+      const task = findTaskById(view.taskId!)!;
+      assert.equal(task.title, "Build auth", "the BB header is not a part of the task");
+      assert.equal(task.description, "Build auth");
+    });
+  }
+});
+
+test("Start by thread: a retry of an allowed message starts once, a retry of another thread's message does not", async (t) => {
+  const { sqlite, bridge, arm, push } = setupStartBridge(t, [CHIEF]);
+  for (const [threadId, from] of [["thr_retry_ok", CHIEF], ["thr_retry_no", "thr_stranger"]] as const) {
+    await arm(threadId);
+    push(threadId,
+      evRequested(threadId, 1, { requestId: "req_A", initiator: "agent", senderThreadId: from, text: chiefText("Build auth", from) }),
+      evRejected(threadId, 2, "req_A", "overloaded", "Try again"),
+      evRequested(threadId, 3, { requestId: "req_B", retryOfRequestId: "req_A", initiator: "system", senderThreadId: null, text: chiefText("Build auth", from) }),
+      evAccepted(threadId, 4, "req_B", "turn_2"));
+  }
+  const view = await bridge.ensureIntake("thr_retry_ok");
+  assert.equal(view.rootRequestId, "req_A");
+  assert.ok(view.taskId);
+  assert.equal((await bridge.ensureIntake("thr_retry_ok")).taskId, view.taskId);
+  assert.equal(listThreadIntakesByParent(sqlite, "thr_retry_ok").length, 1);
+  assert.equal((await bridge.ensureIntake("thr_retry_no")).taskId, null);
+});
+
+test("Start by thread: a message sent before Handoff was enabled does not start it", async (t) => {
+  const { bridge, arm, push } = setupStartBridge(t, [CHIEF]);
+  push("thr_before",
+    evRequested("thr_before", 1, { requestId: "req_1", initiator: "agent", senderThreadId: CHIEF, text: chiefText("Build auth") }),
+    evAccepted("thr_before", 2, "req_1", "turn_1"));
+  await arm("thr_before");
+  assert.equal((await bridge.ensureIntake("thr_before")).mode, "armed");
+});
+
+test("Start by thread: the BB header does not hide a reference to an existing plan", async (t) => {
+  const { tmpRoot, bridge, arm, push } = setupStartBridge(t, [CHIEF]);
+  fs.mkdirSync(path.join(tmpRoot, ".ai-factory", "plans"), { recursive: true });
+  fs.writeFileSync(path.join(tmpRoot, ".ai-factory", "plans", "auth.md"), "# Auth\n\n- [ ] Task 1: login\n", "utf8");
+  await arm("thr_plan");
+  push("thr_plan",
+    evRequested("thr_plan", 1, { requestId: "req_1", initiator: "agent", senderThreadId: CHIEF, text: chiefText("/aif-implement .ai-factory/plans/auth.md") }),
+    evAccepted("thr_plan", 2, "req_1", "turn_1"));
+  const view = await bridge.ensureIntake("thr_plan");
+  assert.equal(view.errorText, null);
+  assert.equal(view.route, "adopt");
+  assert.equal(findTaskById(view.taskId!)?.planPath, ".ai-factory/plans/auth.md");
+});
+
+test("Start by thread: during the interview an allowed thread does not answer, a human does", async (t) => {
+  const { bridge, arm, push } = setupStartBridge(t, [CHIEF]);
+  const id = "thr_interview";
+  const brief = ["```handoff-brief", JSON.stringify({ slug: "auth", goal: "Build auth", constraints: [], outOfScope: [], criteria: ["works"], decisions: [], references: [],
+    facts: [], proposals: [], unknowns: [], research: null, reconciliation: false }), "```"].join("\n");
+  await arm(id, true);
+  push(id,
+    evRequested(id, 1, { requestId: "req_start", initiator: "agent", senderThreadId: CHIEF, text: chiefText("Build auth") }),
+    evAccepted(id, 2, "req_start", "turn_1"),
+    evAgentMessage(id, 3, "turn_1", "Какой провайдер входа использовать?"),
+    evTurnCompleted(id, 4, "turn_1", "completed"));
+  assert.equal((await bridge.ensureIntake(id)).mode, "grilling");
+
+  // The allowed thread replies, and the turn it causes even brings a valid brief: neither counts.
+  push(id,
+    evRequested(id, 5, { requestId: "req_chief", initiator: "agent", senderThreadId: CHIEF, text: chiefText("GitHub") }),
+    evAccepted(id, 6, "req_chief", "turn_2"),
+    evAgentMessage(id, 7, "turn_2", brief),
+    evTurnCompleted(id, 8, "turn_2", "completed"));
+  const afterChief = await bridge.ensureIntake(id);
+  assert.equal(afterChief.mode, "grilling");
+  assert.equal(afterChief.taskId, null);
+  assert.equal(afterChief.rootRequestId, "req_start");
+
+  push(id,
+    evRequested(id, 9, { requestId: "req_human", initiator: "user", senderThreadId: null, text: "GitHub" }),
+    evAccepted(id, 10, "req_human", "turn_3"),
+    evAgentMessage(id, 11, "turn_3", brief));
+  const afterHuman = await bridge.ensureIntake(id);
+  assert.ok(afterHuman.taskId);
+  assert.equal(afterHuman.route, "grilling");
+});
+
+test("Start by thread: a retry of the starting message continues its interview", async (t) => {
+  const { sqlite, bridge, arm, push } = setupStartBridge(t, [CHIEF]);
+  const id = "thr_interview_retry";
+  await arm(id, true);
+  push(id,
+    evRequested(id, 1, { requestId: "req_start", initiator: "agent", senderThreadId: CHIEF, text: chiefText("Build auth") }),
+    evAccepted(id, 2, "req_start", "turn_1"));
+  await bridge.ensureIntake(id);
+  push(id,
+    evRequested(id, 3, { requestId: "req_retry", retryOfRequestId: "req_start", initiator: "system", senderThreadId: null, text: chiefText("Build auth") }),
+    evAccepted(id, 4, "req_retry", "turn_2"));
+  assert.equal((await bridge.ensureIntake(id)).mode, "grilling");
+  const row = sqlite.prepare("SELECT grilling_request_id AS req, grilling_turn_ids_json AS turns FROM aifh_thread_bridge_state WHERE parent_thread_id = ?").get(id) as { req: string; turns: string };
+  assert.equal(row.req, "req_retry");
+  assert.deepEqual(JSON.parse(row.turns), ["turn_1", "turn_2"]);
+});

@@ -70,6 +70,7 @@ export interface HandoffCoreDeps {
   resolveStageSelection?: BbRuntimeAdapterDeps["resolveStageSelection"];
   resolveSkillFile?: BbRuntimeAdapterDeps["resolveSkillFile"];
   resolveIntakeSettings?: ThreadBridgeDeps["resolveIntakeSettings"];
+  mayStartHandoff?: ThreadBridgeDeps["mayStartHandoff"];
   serializeCheckoutMutation?: ThreadBridgeDeps["serializeCheckoutMutation"];
   hasActiveCheckoutRun?: ThreadBridgeDeps["hasActiveCheckoutRun"];
   confirmExtraTaskWorkStopped?: ThreadBridgeDeps["confirmExtraTaskWorkStopped"];
@@ -243,6 +244,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     wake: deps.autoStart === false && !hasBackgroundService ? undefined : (reason) => wake(reason),
     invalidateThread: deps.invalidateThread,
     resolveIntakeSettings: deps.resolveIntakeSettings,
+    mayStartHandoff: deps.mayStartHandoff,
     serializeCheckoutMutation: deps.serializeCheckoutMutation,
     hasActiveCheckoutRun: deps.hasActiveCheckoutRun,
     confirmExtraTaskWorkStopped: deps.confirmExtraTaskWorkStopped,

@@ -17,6 +17,7 @@ import { attachChatChecks, hasBlockingGateForTarget, readChatChecks, resolveObse
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './checks/check-actions.ts';
 import { SnapshotCache } from './project/snapshot-cache.ts';
 import { parseTrustedAifDirs, withTrustedAifDirs } from './project/trusted-aif-setting.ts';
+import { parseHandoffStartThreads } from './handoff/handoff-start-threads.ts';
 import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, folderScopeKey, normalizeScopePath, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './workflow/aif-mode.ts';
 import { versionSampleFresh } from './project/versions.ts';
 import { DECISIONS_URL, chipContext, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringErrorMessage, scoringKey } from './chat/chip-scoring.ts';
@@ -292,12 +293,23 @@ export default async function plugin(bb: BbPluginApi) {
         const { error } = parseTrustedAifDirs(value);
         if (error) ctx.addIssue({ code: 'custom', message: error });
       }) },
+    handoffStartThreads: { type: 'string', label: 'Треды, чьё сообщение запускает включённый Handoff (номер thr_…, по одному на строку)', experimental_multiline: true, default: '',
+      experimental_schema: z.string().max(100_000).superRefine((value, ctx) => {
+        const { error } = parseHandoffStartThreads(value);
+        if (error) ctx.addIssue({ code: 'custom', message: error });
+      }) },
   });
   let trustedAifDirs: string[] = [];
   const applyTrustedAifDirs = (raw: string) => {
     const { dirs, error } = parseTrustedAifDirs(raw);
     if (error) bb.log.warn(`aif-chat: trustedAifDirs ignored, no linked .ai-factory folder is allowed: ${error}`);
     trustedAifDirs = dirs;
+  };
+  let handoffStartThreads: ReadonlySet<string> = new Set();
+  const applyHandoffStartThreads = (raw: string) => {
+    const { threads, error } = parseHandoffStartThreads(raw);
+    if (error) bb.log.warn(`aif-chat: handoffStartThreads ignored, no thread may start Handoff: ${error}`);
+    handoffStartThreads = threads;
   };
   const host = withTrustedAifDirs(bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals }), () => trustedAifDirs);
   registerWorktreeProvider(bb, host);
@@ -959,9 +971,11 @@ export default async function plugin(bb: BbPluginApi) {
   const initialSettings = await settings.get();
   let enabled = initialSettings.enabled;
   applyTrustedAifDirs(initialSettings.trustedAifDirs);
+  applyHandoffStartThreads(initialSettings.handoffStartThreads);
   settings.onChange(next => {
     enabled = next.enabled;
     applyTrustedAifDirs(next.trustedAifDirs);
+    applyHandoffStartThreads(next.handoffStartThreads);
     const ids = new Set<string>();
     for (const listeners of watchers.values()) for (const id of listeners) ids.add(id);
     bb.rpc.experimental_invalidate(['system-instructions', ...[...ids].map(threadTag)]);
@@ -4162,6 +4176,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return allSettled;
     },
+    mayStartHandoff: senderThreadId => handoffStartThreads.has(senderThreadId),
     resolveIntakeSettings: async (threadId) => {
       const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
       if (!bundle) return null;

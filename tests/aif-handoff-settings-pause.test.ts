@@ -8,6 +8,7 @@ import { createFakePluginHost, makePluginAgentConfigurationContext, makeThreadRe
 import plugin, { resolveThreadEnvironmentId } from '../src/server.ts';
 import { hasActiveHandoffRunOnCheckout, readTaskRevision, recordHandoffThreadLink } from '../src/handoff/handoff-server-bridge.ts';
 import { readDelegation, writeDelegation } from '../src/handoff/delegation.ts';
+import { parseHandoffStartThreads } from '../src/handoff/handoff-start-threads.ts';
 import { DEFAULT_AIF_PROJECT_CONFIG } from '../src/project/aif-config.ts';
 import { cleanRpcObject } from '../src/model.ts';
 import { threadRuntime } from './fixtures.ts';
@@ -6175,3 +6176,81 @@ for (const card of ['AI Factory', 'Handoff'] as const) {
     }
   });
 }
+
+test('parseHandoffStartThreads: one thread ID per line, one wrong line allows nothing', () => {
+  assert.deepEqual([...parseHandoffStartThreads('').threads], []);
+  assert.deepEqual([...parseHandoffStartThreads(' thr_a1 \r\n\nthr_b2\nthr_a1').threads], ['thr_a1', 'thr_b2']);
+  for (const line of ['a1', 'thr_', '"thr_a1"', '@thread:thr_a1', 'thr_a1,thr_b2', 'thr_a1 thr_b2', '*', 'thr_*']) {
+    const { threads, error } = parseHandoffStartThreads(`thr_ok\n${line}`);
+    assert.equal(threads.size, 0, line);
+    assert.match(error ?? '', /^Строка 2: нужен номер треда/, line);
+  }
+  assert.equal(parseHandoffStartThreads(Array(100).fill('thr_a1').join('\n')).error, null);
+  assert.match(parseHandoffStartThreads(Array(101).fill('thr_a1').join('\n')).error ?? '', /больше 100/);
+});
+
+test('handoffStartThreads: a listed thread starts the cycle and drives it by RPC, others do not', async () => {
+  const ws = await createTempWorkspace();
+  const h = await createSettingsHarness({ root: ws.root });
+  const id = h.threadId;
+  let seq = 0;
+  const events: any[] = [];
+  const tell = (from: string, text: string) => {
+    const n = ++seq;
+    const scope = { kind: 'turn', turnId: `turn_${n}` };
+    events.push(
+      { seq: n * 2 - 1, type: 'client/turn/requested', scope, data: { requestId: `req_${n}`, initiator: 'agent', senderThreadId: from, source: 'tell',
+        input: [{ type: 'text', text: `[bb message from thread:${from}]\n\n${text}`, mentions: [] }] } },
+      { seq: n * 2, type: 'turn/input/accepted', scope, data: { clientRequestId: `req_${n}` } });
+    h.setParentEvents([...events]);
+  };
+  const start = () => h.harness.behavior.callAgentTool('handoff_start', {}, { threadId: id, projectId: h.projectId } as any).then(() => h.rpc('handoffMode', { threadId: id }));
+  const status = () => h.rpc('handoffStatus', { threadId: id });
+  const event = async (name: string) => {
+    const view = await status();
+    return h.rpc('handoffTaskEvent', { threadId: id, taskId: view.id, revision: view.revision, event: name });
+  };
+  try {
+    await h.rpc('enableHandoff', { threadId: id, previous: null, remember: false });
+    // Only this task waits for the approval of its plan; the project keeps the automatic mode.
+    await h.rpc('setHandoffSettings', { threadId: id, scope: 'task', patch: { autoMode: false } });
+    assert.equal((await h.rpc('handoffSettings', { threadId: id, scope: 'project' })).effective.autoMode, true);
+
+    tell('thr_chief', 'Empty list');
+    assert.equal((await start()).mode, 'armed');
+
+    await h.harness.behavior.setSettings({ handoffStartThreads: 'thr_other\nthr_chief' });
+    assert.equal((await start()).mode, 'armed', 'a message refused earlier does not start the cycle later');
+    tell('thr_stranger', 'Not in the list');
+    assert.equal((await start()).mode, 'armed');
+
+    await assert.rejects(h.harness.behavior.setSettings({ handoffStartThreads: 'thr_chief\nchief' }), /Строка 2/);
+
+    tell('thr_chief', 'Ship feature');
+    assert.equal((await start()).mode, 'active');
+    let view = await status();
+    await waitUntil(async () => (view = await status()).status !== 'planning');
+    assert.equal(view.autoMode, false);
+    assert.equal(findTaskById(view.id)?.title, 'Ship feature');
+
+    forceTaskState(view.id, { status: 'plan_ready', updatedAt: new Date(Date.now() + 100).toISOString() });
+    assert.ok((await status()).permittedActions.includes('start_implementation'));
+    assert.notEqual((await event('start_implementation')).status, 'plan_ready');
+    await waitUntil(async () => (await status()).activeWorkers.length === 0);
+
+    forceTaskState(view.id, { status: 'blocked_external', blockedFromStatus: 'implementing', updatedAt: new Date(Date.now() + 150).toISOString() });
+    assert.notEqual((await event('retry_from_blocked')).status, 'blocked_external');
+    await waitUntil(async () => (await status()).activeWorkers.length === 0);
+
+    const calls = h.hostCalls.length;
+    const spawned = h.spawnedCalls.length;
+    forceTaskState(view.id, { status: 'done', paused: false, updatedAt: new Date(Date.now() + 200).toISOString() });
+    assert.equal((await event('approve_done')).status, 'verified');
+    // Approval only changes the status: no merge, no branch change, and no agent that could commit or push.
+    assert.deepEqual(h.hostCalls.slice(calls).map(call => call.method).filter(method => /merge|EnsureFeatureBranch|RestorePersistedBranch/i.test(method)), []);
+    assert.equal(h.spawnedCalls.length, spawned);
+  } finally {
+    await h.cleanup();
+    await ws.cleanup();
+  }
+});
