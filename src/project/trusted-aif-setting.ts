@@ -24,8 +24,8 @@ export function parseTrustedAifDirs(raw: string): { dirs: string[]; error: strin
   return { dirs: lines.map(line => line.dir), error: null };
 }
 
-// Host methods that touch `.ai-factory` or read its config; the rest have strict inputs and never receive the folders.
-const METHODS = new Set<PropertyKey>(['collect', 'delegation', 'setDelegation', 'readAifConfig', 'writeAifConfig', 'watch',
+// Host methods that touch `.ai-factory`, read its config or look for skills; the rest have strict inputs and never receive the folders.
+const METHODS = new Set<PropertyKey>(['resolveSkillFile', 'collect', 'delegation', 'setDelegation', 'readAifConfig', 'writeAifConfig', 'watch',
   'hwaGetProjectConfig', 'hwaGetCanonicalPlanPath', 'hwaSyncPlanText', 'hwaFileExists', 'hwaReadTextFile',
   'hwaProjectUsesSharedBranchIsolation', 'hwaProjectSupportsTaskWorktrees', 'hwaEnsureFeatureBranch', 'hwaRestorePersistedBranch', 'hwaEnsureTaskWorktree']);
 

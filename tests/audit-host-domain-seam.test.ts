@@ -295,6 +295,50 @@ test("C3-02: resolveSkillFile never inlines symlinked SKILL.md escaping checkout
   assert.equal(safeFallback.content, "# Safe In-Checkout Skill\n");
 });
 
+test("Linked skills: a skill is found through a link into a shared folder and nowhere else", async (t) => {
+  const outer = makeTempDir(t, "aif-linked-skill-");
+  const skill = "aif-linked-skill-test";
+  const shared = path.join(outer, "shared");
+  const write = (dir: string, text = "# Linked\n") => {
+    fs.mkdirSync(path.join(dir, skill), { recursive: true });
+    fs.writeFileSync(path.join(dir, skill, "SKILL.md"), text, "utf8");
+  };
+  const repo = (name: string, link: string, target: string) => {
+    const root = path.join(outer, name);
+    fs.mkdirSync(path.dirname(path.join(root, link)), { recursive: true });
+    if (!tryCreateSymlink(target, path.join(root, link), "dir")) t.skip("no symlinks");
+    return root;
+  };
+  write(path.join(shared, "app", ".claude", "skills"));
+  write(path.join(outer, "shared-other", ".claude", "skills"));
+  write(path.join(outer, "elsewhere"));
+  const app = repo("app", ".claude", path.join(shared, "app", ".claude"));
+  const found = { path: `.claude/skills/${skill}/SKILL.md`, content: "# Linked\n" };
+
+  assert.deepEqual(await resolveSkillFile({ root: app, skill, trustedAifDirs: [shared] }), found);
+  const skillsOnly = repo("skills-only", ".claude/skills", path.join(shared, "app", ".claude", "skills"));
+  assert.deepEqual(await resolveSkillFile({ root: skillsOnly, skill, trustedAifDirs: [shared] }), found);
+  const empty = path.join(outer, "empty");
+  fs.mkdirSync(empty);
+  assert.deepEqual(await resolveSkillFile({ root: empty, fallbackRoot: app, skill, trustedAifDirs: [shared] }), found);
+
+  // The shared folder contains one more link that leads out of it.
+  fs.mkdirSync(path.join(shared, "escape", "skills"), { recursive: true });
+  tryCreateSymlink(path.join(outer, "elsewhere", skill), path.join(shared, "escape", "skills", skill), "dir");
+  const refused: Record<string, { root: string; trustedAifDirs?: string[] }> = {
+    "no setting": { root: app },
+    "empty setting": { root: app, trustedAifDirs: [] },
+    "another shared folder": { root: app, trustedAifDirs: [path.join(outer, "elsewhere")] },
+    "a folder with the same beginning": { root: repo("prefix", ".claude", path.join(outer, "shared-other", ".claude")), trustedAifDirs: [shared] },
+    "a second link that leads out": { root: repo("escape", ".claude", path.join(shared, "escape")), trustedAifDirs: [shared] },
+    "a missing shared folder": { root: app, trustedAifDirs: [path.join(outer, "missing")] },
+  };
+  for (const [name, input] of Object.entries(refused)) {
+    assert.deepEqual(await resolveSkillFile({ ...input, skill }), { path: null }, name);
+    assert.deepEqual(await resolveSkillFile({ ...input, root: empty, fallbackRoot: input.root, skill }), { path: null }, `${name}, fallback`);
+  }
+});
+
 test("C3-04 & C3-05: check-history handles quoted paths with spaces/special chars, bare classic/ultra slugs, empty switch paths, A->B->A round-trips, and 3-directory isolation", () => {
   const mkGateMsg = (seq: number, gate: "verify" | "review", files: string[], status: "fail" | "pass") =>
     ({

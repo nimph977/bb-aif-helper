@@ -107,6 +107,7 @@ export const hostContract = defineRpcContract({
       root: z.string().min(1).max(4096),
       fallbackRoot: z.string().min(1).max(4096).optional(),
       skill: z.string().regex(/^aif(?:-[a-z0-9]+)*$/),
+      trustedAifDirs: trustedAifDirsSchema.optional(),
     }).strict(),
     output: z.object({ path: z.string().nullable(), content: z.string().nullable().optional() }),
     experimental_retryable: true,

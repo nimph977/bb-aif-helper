@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,7 @@ import { BASIC_PLAN_ROOTS, usesBasicWorkflow, isCompletedPlan } from '../workflo
 import { planVerification } from '../plans/plan-verification.ts';
 import { planSettings, supportsAif222 } from './aif222.ts';
 import { markdownOutsideFences } from '../plans/markdown-fences.ts';
-import { AIF_DIR, locateAifPath, resolveTrustedAifDir, type TrustedAifDirs } from '../../lib/handoff-core/seam/trusted-aif-dir.ts';
+import { AIF_DIR, isInsideSharedDir, locateAifPath, resolveTrustedAifDir, type TrustedAifDirs } from '../../lib/handoff-core/seam/trusted-aif-dir.ts';
 
 const exec = promisify(execFile);
 const MAX_FILE = 1024 * 1024;
@@ -252,6 +253,7 @@ async function scanCheckoutForSkill(
   baseDir: string,
   skill: string,
   inlineAlways: boolean,
+  trustedAifDirs: TrustedAifDirs,
 ): Promise<{ path: string; content?: string | null } | null> {
   const checkout = await fs.realpath(baseDir).catch(() => null);
   if (!checkout) return null;
@@ -268,13 +270,15 @@ async function scanCheckoutForSkill(
     if (!clean || clean.split('/').some(p => !p || p === '.' || p === '..' || p === '.git')) continue;
     const candidate = path.join(checkout, clean, skill, 'SKILL.md');
     try {
-      const real = await fs.realpath(candidate);
+      // The native call also restores the letter case, like the shared folders it is compared with.
+      const real = realpathSync.native(candidate);
       if (!(await fs.stat(real)).isFile()) continue;
       const fold = (p: string) => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p);
       const rel = path.relative(fold(checkout), fold(real));
       const insideCheckout = Boolean(rel) && rel !== '.' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
-      if (!insideCheckout) continue;
-      if (!inlineAlways) {
+      if (!insideCheckout && !isInsideSharedDir(real, trustedAifDirs)) continue;
+      // A linked skill is inlined: a provider may keep its agent from reading outside the checkout.
+      if (!inlineAlways && insideCheckout) {
         return { path: `${clean}/${skill}/SKILL.md` };
       }
       const content = await readSkillContent(real);
@@ -290,15 +294,15 @@ async function scanCheckoutForSkill(
  * -> user-home skill dirs -> global `ai-factory` package skills (with inline content).
  */
 export async function resolveSkillFile(
-  { root, fallbackRoot, skill }: { root: string; fallbackRoot?: string; skill: string },
+  { root, fallbackRoot, skill, trustedAifDirs }: { root: string; fallbackRoot?: string; skill: string; trustedAifDirs?: string[] },
 ): Promise<{ path: string | null; content?: string | null }> {
   if (!/^aif(?:-[a-z0-9]+)*$/.test(skill)) return { path: null };
 
-  const fromRoot = await scanCheckoutForSkill(root, skill, false);
+  const fromRoot = await scanCheckoutForSkill(root, skill, false, trustedAifDirs);
   if (fromRoot) return fromRoot;
 
   if (fallbackRoot && fallbackRoot !== root) {
-    const fromFallback = await scanCheckoutForSkill(fallbackRoot, skill, true);
+    const fromFallback = await scanCheckoutForSkill(fallbackRoot, skill, true, trustedAifDirs);
     if (fromFallback) return fromFallback;
   }
 

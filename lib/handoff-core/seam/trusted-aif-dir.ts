@@ -24,6 +24,12 @@ function realSharedDir(dir: string): string | null {
   }
 }
 
+/** True when a canonical path lies strictly inside a shared folder; a shared folder itself never counts. */
+export function isInsideSharedDir(realTarget: string, trusted: TrustedAifDirs): boolean {
+  const shared = (trusted ?? []).map(realSharedDir).filter((dir) => dir !== null);
+  return shared.every((dir) => relative(dir, realTarget)) && shared.some((dir) => isStrictlyInsideRoot(dir, realTarget));
+}
+
 /**
  * The folder behind a linked `<realRoot>/.ai-factory`, or null when the owner has not allowed it: its
  * canonical path must lie strictly inside one of the shared folders, and a shared folder itself is
@@ -40,9 +46,7 @@ export function resolveTrustedAifDir(realRoot: string, trusted: TrustedAifDirs):
     if (!lstatSync(link).isSymbolicLink()) return null;
     // The native call also restores the letter case, so a path typed in another case still matches on macOS and Windows.
     const target = realpathSync.native(link);
-    const shared = trusted.map(realSharedDir).filter((dir) => dir !== null);
-    if (shared.some((dir) => !relative(dir, target))) return null;
-    if (!shared.some((dir) => isStrictlyInsideRoot(dir, target))) return null;
+    if (!isInsideSharedDir(target, trusted)) return null;
     return statSync(target).isDirectory() ? target : null;
   } catch {
     return null;

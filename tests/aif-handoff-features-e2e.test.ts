@@ -1434,6 +1434,24 @@ for (const refusal of [
   });
 }
 
+test('E2E linked skills: the planner gets the text of a skill behind a link into the shared folder', async (t) => {
+  const { tmpRoot, repoDir, cleanup } = await createTempGitRepo();
+  const shared = path.join(tmpRoot, 'shared');
+  await fs.mkdir(path.join(shared, 'app'), { recursive: true });
+  await fs.rename(path.join(repoDir, '.codex'), path.join(shared, 'app', '.codex'));
+  await fs.symlink(path.join(shared, 'app', '.codex'), path.join(repoDir, '.codex'), 'junction');
+  runGit(repoDir, ['add', '-A']);
+  runGit(repoDir, ['commit', '-qm', 'link skills']);
+  const env = await createE2EHarness({ t, repoDir, tmpRootCleanup: cleanup, onSpawn: () => ({ kind: 'stay_active' }) });
+  await env.h.harness.behavior.setSettings({ trustedAifDirs: shared });
+  await env.rpc('setHandoffSettings', { projectId: env.projectId, scope: 'project', patch: { autoMode: true, explore: false, planMode: 'full' } });
+  await env.rpc('enableHandoff', { threadId: env.defaultThreadId, previous: null });
+  await env.pushUserTurn('Implement feature');
+  await env.waitForStatus(() => env.spawnedCalls.length > 0);
+  assert.equal(env.spawnedCalls.length, 1, JSON.stringify(env.logMessages.slice(-20)));
+  assert.match(env.spawnedCalls[0]!.agentOnlyText, /Skill instructions for aif-plan/);
+});
+
 // ---------------------------------------------------------------------------
 // Scenario 5: rework in new session + confirmed Stop with 500 -> idle/idle
 // ---------------------------------------------------------------------------
