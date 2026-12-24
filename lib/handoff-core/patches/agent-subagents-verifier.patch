@@ -61,7 +61,7 @@
    const workflowSpec = createRuntimeWorkflowSpec({
      workflowKind: "verifier",
      prompt,
-@@ -132,15 +141,19 @@
+@@ -132,35 +141,39 @@
  
    for (let fixAttempts = 0; ; fixAttempts++) {
      let resultText: string;
@@ -83,8 +83,14 @@
          workflowKind: "verifier",
          fallbackSlashCommand: verifySlashCommand,
        }));
-@@ -152,15 +165,15 @@
-       );
+     } catch (err) {
+       if (fixAttempts === 0) throw err;
+       log.error({ taskId, fixAttempts, err }, "Verification failed after remediation");
+-      throw new StageManualBlockError(
++      throw Object.assign(new StageManualBlockError(
+         "Verification failed after remediation. The working tree may contain changes; inspect it before retrying.",
+-      );
++      ), { cause: err });
      }
      if (!remediationEnabled && expectedBranch) {
 -      assertCurrentBranch(projectRoot, expectedBranch);
@@ -123,7 +129,7 @@
  
  ${scopeConstraint}
  
-@@ -242,7 +260,7 @@
+@@ -242,18 +260,19 @@
        });
        saveReport(taskId, `Verify remediation ${fixAttempts + 1}`, fixResult.resultText);
        if (expectedBranch) {
@@ -132,7 +138,14 @@
        }
      } catch (err) {
        log.error(
-@@ -255,5 +273,6 @@
+         { taskId, fixAttempt: fixAttempts + 1, err },
+         "Verify remediation failed; manual inspection required",
+       );
+-      throw new StageManualBlockError(
++      throw Object.assign(new StageManualBlockError(
+         "Verify remediation failed. The working tree may contain partial changes; inspect it before retrying. Automatic retry is disabled.",
+-      );
++      ), { cause: err });
      }
    }
  

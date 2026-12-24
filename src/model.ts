@@ -236,6 +236,7 @@ export const handoffErrorCategorySchema = z.enum([
   'git_repo_invalid',
   // 3) StageManualBlockError & BB Thread lifecycle & verify gate
   'spawn_rejected',
+  'skill_not_found',
   'worker_stalled',
   'worker_deleted',
   'verify_blocking_gate',

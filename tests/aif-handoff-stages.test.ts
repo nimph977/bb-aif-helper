@@ -1030,6 +1030,7 @@ test("runVerifier runs /aif-verify FAIL -> /aif-fix -> /aif-verify PASS remediat
   const fixErr = await runVerifier(fixFailTask.id, projectRoot).catch((e: unknown) => e);
   assert.ok(fixErr instanceof StageManualBlockError);
   assert.ok(fixErr.blockedReason.includes("Automatic retry is disabled"));
+  assert.ok(fixErr.cause, "the failure of the nested step stays readable for the coordinator");
   const recovery = classifyStageError({
     taskId: fixFailTask.id,
     stageLabel: "verify",

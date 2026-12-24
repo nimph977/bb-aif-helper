@@ -443,9 +443,9 @@ test("classifyStageError redacts leaked secrets from blockedReason/activity log 
 // handoffBlockGuidance (handoff-recovery-view.ts) — all 25 categories, 0 regex
 // ---------------------------------------------------------------------------
 
-test("handoffBlockGuidance covers all 25 HandoffErrorCategory values cleanly without regex parsing", () => {
+test("handoffBlockGuidance covers all 26 HandoffErrorCategory values cleanly without regex parsing", () => {
   const allCategories = handoffErrorCategorySchema.options;
-  assert.equal(allCategories.length, 25);
+  assert.equal(allCategories.length, 26);
 
   for (const category of allCategories) {
     const guidance = handoffBlockGuidance(makeBlockInfo(category));

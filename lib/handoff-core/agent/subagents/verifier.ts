@@ -160,9 +160,9 @@ Task description: ${task.description}`;
     } catch (err) {
       if (fixAttempts === 0) throw err;
       log.error({ taskId, fixAttempts, err }, "Verification failed after remediation");
-      throw new StageManualBlockError(
+      throw Object.assign(new StageManualBlockError(
         "Verification failed after remediation. The working tree may contain changes; inspect it before retrying.",
-      );
+      ), { cause: err });
     }
     if (!remediationEnabled && expectedBranch) {
       await assertCurrentBranch(projectRoot, expectedBranch);
@@ -267,9 +267,9 @@ ${JSON.stringify({ blockers: gate.blockers ?? [] })}`;
         { taskId, fixAttempt: fixAttempts + 1, err },
         "Verify remediation failed; manual inspection required",
       );
-      throw new StageManualBlockError(
+      throw Object.assign(new StageManualBlockError(
         "Verify remediation failed. The working tree may contain partial changes; inspect it before retrying. Automatic retry is disabled.",
-      );
+      ), { cause: err });
     }
   }
 

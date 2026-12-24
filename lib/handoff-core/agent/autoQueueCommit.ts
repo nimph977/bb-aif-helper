@@ -64,7 +64,7 @@ function blockForCommitFailure(taskId: string, reason: string, err?: unknown): n
   appendTaskActivityLog(taskId, `[${failedAt}] [auto-queue-commit] Failed: ${reason}`);
   void notifyTaskBroadcast(taskId, "task:updated", {});
   log.error({ taskId, err, reason }, "Auto-queue commit gate failed");
-  throw new StageManualBlockError(reason);
+  throw Object.assign(new StageManualBlockError(reason), { cause: err });
 }
 
 async function isVerifiedSingleCommit(

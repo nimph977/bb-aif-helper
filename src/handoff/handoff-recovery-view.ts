@@ -385,6 +385,23 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
         ],
       };
 
+    case 'skill_not_found':
+      return {
+        ...base,
+        title: 'Скилл не найден',
+        summary: localizedSummary,
+        showCountdown: false,
+        highlightRolePicker: false,
+        expandRolePicker: false,
+        showCommentInput: false,
+        commentPlaceholder: null,
+        actions: [
+          retryAction('Повторить шаг', true),
+          ...(block.canSwitchModel ? [switchModelAction(`Сменить модель роли (${roleLabel})`)] : []),
+          STOP_ACTION,
+        ],
+      };
+
     case 'spawn_rejected':
       return {
         ...base,

@@ -9,15 +9,16 @@
  import {
    logger,
    getEnv,
-@@ -57,6 +57,7 @@ import {
+@@ -57,6 +57,8 @@ import {
    projectUsesSharedBranchIsolation,
  } from "./gitBranch.js";
  import { flushActivityQueue } from "./hooks.js";
 +import { getProjectConfigRefusal } from "../seam/host-config.js";
++import { withSkillNotFoundReason } from "../seam/skill-not-found.js";
  import {
    notifyTaskBroadcast,
    notifyProjectBroadcast,
-@@ -298,7 +299,7 @@ async function runStageWithTimeout(
+@@ -298,7 +300,7 @@ async function runStageWithTimeout(
      );
    } catch (err) {
      if (!abort.signal.aborted) {
@@ -26,7 +27,7 @@
        log.warn({ taskId, stage: stageLabel }, "Aborted subagent process after stage timeout");
      }
      // Verify may be applying a fix when the outer stage timeout interrupts it.
-@@ -317,6 +318,9 @@ async function runStageWithTimeout(
+@@ -317,6 +319,9 @@ async function runStageWithTimeout(
    }
  }
  
@@ -36,7 +37,7 @@
  /** Update task status with optional field overrides and broadcast. */
  function updateTaskStatus(
    taskId: string,
-@@ -347,39 +351,41 @@ async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: stri
+@@ -347,39 +352,41 @@ async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: stri
    }
  }
  
@@ -89,7 +90,7 @@
    if (!dirtyPreview) {
      return false;
    }
-@@ -642,8 +648,23 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -642,8 +649,23 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
        );
        return false;
      }
@@ -113,7 +114,7 @@
  
      flushActivityQueue(task.id);
  
-@@ -658,13 +679,25 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -658,13 +680,25 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
        clearTaskActiveRuntimeSelection(task.id);
        clearTaskRuntimeLimitSnapshot(task.id);
        const doneStatus = shouldRunSkillsModeVerify(task) ? "verify" : "done";
@@ -143,7 +144,7 @@
        log.info(
          { taskId: task.id, from: stage.inProgress, to: doneStatus },
          shouldRunSkillsModeVerify(task)
-@@ -742,6 +775,8 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -742,6 +776,8 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
        if (outcome?.status === "rework_requested") {
          clearTaskActiveRuntimeSelection(task.id);
          clearTaskRuntimeLimitSnapshot(task.id);
@@ -152,7 +153,7 @@
          updateTaskStatus(
            task.id,
            "implementing",
-@@ -754,8 +789,10 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -754,8 +790,10 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
              reviewIterationCount: outcome.currentIteration,
              manualReviewRequired: false,
              autoReviewState: outcome.autoReviewState,
@@ -165,7 +166,7 @@
              commitSha: null,
              autoQueueCommitError: null,
              autoQueueCommitCompletedAt: null,
-@@ -768,6 +805,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -768,6 +806,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
              from: stage.inProgress,
              to: "implementing",
              reviewIteration: outcome.currentIteration,
@@ -173,7 +174,7 @@
            },
            "Auto review gate requested changes, restarting implementing stage",
          );
-@@ -778,10 +816,18 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -778,10 +817,18 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
          await ensureCommitBeforeTerminalStatus(task, project.rootPath);
          clearTaskActiveRuntimeSelection(task.id);
          clearTaskRuntimeLimitSnapshot(task.id);
@@ -196,7 +197,7 @@
          log.info(
            { taskId: task.id, from: stage.inProgress, to: "done" },
            "Auto review gate accepted review, moving to done",
-@@ -794,14 +840,22 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -794,14 +841,22 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
      if (successStatus === "done" || successStatus === "verified") {
        await ensureCommitBeforeTerminalStatus(task, project.rootPath);
      }
@@ -220,7 +221,7 @@
        },
        { title: taskTitle, fromStatus: stage.inProgress },
      );
-@@ -812,6 +866,9 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -812,6 +867,9 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
      );
      return true;
    } catch (err) {
@@ -230,7 +231,7 @@
      if (!isTaskAttemptCurrent(task.id)) {
        log.info(
          { taskId: task.id, stage: stage.label },
-@@ -819,6 +876,19 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -819,12 +877,25 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
        );
        return false;
      }
@@ -250,7 +251,14 @@
      const recovery = classifyStageError({
        taskId: task.id,
        stageLabel: stage.label,
-@@ -871,15 +941,42 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+       sourceStatus,
+       retryCount: task.retryCount ?? 0,
+-      err,
++      err: withSkillNotFoundReason(task.id, err),
+     });
+ 
+     switch (recovery.kind) {
+@@ -871,15 +942,42 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
          );
          break;
  
@@ -300,7 +308,7 @@
      }
  
      flushActivityQueue(task.id);
-@@ -896,7 +993,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -896,7 +994,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
   * as the human `start_ai` event). Clears `scheduledAt` atomically, records an
   * activity-log entry, and broadcasts `task:scheduled_fired`.
   */
@@ -309,7 +317,7 @@
    const nowIso = new Date().toISOString();
    const due = listDueScheduledTasks(nowIso);
    if (due.length === 0) {
-@@ -910,12 +1007,12 @@ export function processDueScheduledTasks(): number {
+@@ -910,12 +1008,12 @@ export function processDueScheduledTasks(): number {
    for (const task of due) {
      try {
        const project = findProjectById(task.projectId);
@@ -324,7 +332,7 @@
            : undefined;
        // CAS-style claim: only proceed if the row is still backlog+unpaused
        // at the moment of the write. Prevents racing with auto-queue or with
-@@ -947,6 +1044,13 @@ export function processDueScheduledTasks(): number {
+@@ -947,6 +1045,13 @@ export function processDueScheduledTasks(): number {
          "Scheduled task fired",
        );
      } catch (err) {
@@ -338,7 +346,7 @@
        log.error({ taskId: task.id, err }, "Failed to fire scheduled task");
      }
    }
-@@ -971,7 +1075,7 @@ export function processDueScheduledTasks(): number {
+@@ -971,7 +1076,7 @@ export function processDueScheduledTasks(): number {
   * blocked_external). Terminal = done/verified. Backlog itself is the source
   * pool and doesn't count.
   */
@@ -347,7 +355,7 @@
    const projects = listAutoQueueProjects();
    if (projects.length === 0) {
      log.debug("No projects with auto-queue mode enabled");
-@@ -980,124 +1084,138 @@ export function processAutoQueueAdvance(): number {
+@@ -980,124 +1085,138 @@ export function processAutoQueueAdvance(): number {
  
    let advanced = 0;
    for (const project of projects) {
@@ -589,7 +597,7 @@
      }
    }
  
-@@ -1136,16 +1254,16 @@ function isolatedWorktreePath(worktreePath: string | null, projectRoot: string):
+@@ -1136,16 +1255,16 @@ function isolatedWorktreePath(worktreePath: string | null, projectRoot: string):
    }
  }
  
@@ -609,7 +617,7 @@
      activeTasks.length >= env.COORDINATOR_MAX_CONCURRENT_TASKS_PER_PROJECT
    )
      return null;
-@@ -1186,17 +1304,17 @@ function findRunnableProjectCandidates(
+@@ -1186,17 +1305,17 @@ function findRunnableProjectCandidates(
    }
  }
  
@@ -631,7 +639,7 @@
    if (!canRun) return false;
    return PIPELINE.some(
      (stage) =>
-@@ -1262,9 +1380,9 @@ async function runPollCycle(
+@@ -1262,9 +1381,9 @@ async function runPollCycle(
  
    releaseDueBlockedTasks();
    recoverStaleInProgressTasks();
@@ -643,7 +651,7 @@
  
    const maxProjectLanes = env.COORDINATOR_MAX_CONCURRENT_PROJECTS;
    const globalMaxTasks = env.COORDINATOR_MAX_CONCURRENT_TASKS;
-@@ -1276,13 +1394,17 @@ async function runPollCycle(
+@@ -1276,13 +1395,17 @@ async function runPollCycle(
    // Legacy branch-bound tasks without worktreePath still mutate one shared
    // projectRoot, so those projects stay serial until the legacy task drains.
    const projectConcurrencyCache = new Map<string, { parallel: boolean; max: number }>();
@@ -663,7 +671,7 @@
        cached = {
          parallel: configuredParallel && !requiresSerialExecution,
          max:
-@@ -1304,9 +1426,14 @@ async function runPollCycle(
+@@ -1304,9 +1427,14 @@ async function runPollCycle(
    // Exclude busy projects before the SQL limit so they cannot hide an idle lane.
    // The isolated-admission rollout permits only work that can run in a distinct
    // task worktree; shared checkouts preserve project-local stage order.
@@ -681,7 +689,7 @@
    const projectIds = listCoordinatorActionableProjectIds(maxProjectLanes, { excludeProjectIds });
    if (projectIds.length === 0) {
      log.debug({ overlapping: options.overlapping }, "No actionable project lanes");
-@@ -1325,13 +1452,13 @@ async function runPollCycle(
+@@ -1325,13 +1453,13 @@ async function runPollCycle(
  
    async function processProjectLane(projectId: string): Promise<void> {
      for (const stage of PIPELINE) {
@@ -697,7 +705,7 @@
        const candidates = canRun
          ? findRunnableProjectCandidates(
              projectId,
-@@ -1390,8 +1517,9 @@ async function runPollCycle(
+@@ -1390,8 +1518,9 @@ async function runPollCycle(
            let claimOutcomeUncertain = false;
            let cleanupOwnedByTaskPromise = false;
  
@@ -708,7 +716,7 @@
                const taskIdToRelease =
                  claimedTask?.id ?? (claimOutcomeUncertain ? task.id : undefined);
                if (taskIdToRelease) {
-@@ -1432,7 +1560,7 @@ async function runPollCycle(
+@@ -1432,7 +1561,7 @@ async function runPollCycle(
  
              // Re-read isolation after waiting for capacity; queued candidates may have changed.
              const currentTask = isIsolatedProjectAdmissionEnabled() ? findTaskById(task.id) : task;
@@ -717,7 +725,7 @@
              if (!currentTask || !canRunNow || !canRunNow(currentTask, stage)) {
                log.debug(
                  { taskId: task.id, projectId, stage: stage.label },
-@@ -1489,18 +1617,27 @@ async function runPollCycle(
+@@ -1489,18 +1618,27 @@ async function runPollCycle(
                    execute,
                  )
                : execute();

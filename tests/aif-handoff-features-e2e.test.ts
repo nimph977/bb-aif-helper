@@ -13,6 +13,7 @@ import { experimental_createHostEntryHarness } from '@get-bb/plugin-sdk/testing/
 import hostEntry from '../src/host.ts';
 import plugin from '../src/server.ts';
 import { cleanRpcObject } from '../src/model.ts';
+import { handoffBlockGuidance } from '../src/handoff/handoff-recovery-view.ts';
 import { threadRuntime } from './fixtures.ts';
 import { unbindDb } from '../lib/handoff-core/shared/db.ts';
 import { resetHandoffEnv } from '../lib/handoff-core/seam/env-source.ts';
@@ -163,6 +164,7 @@ export interface E2EHarnessOptions {
   onSpawn?: (call: SpawnedCallRecord) => Promise<SpawnOutcome> | SpawnOutcome;
   onStop?: (info: { threadId: string; attempt: number }) => Promise<{ progress?: 'complete' | 'in-progress'; status?: 'idle' | 'error' | 'stopping' } | void> | { progress?: 'complete' | 'in-progress'; status?: 'idle' | 'error' | 'stopping' } | void;
   onGet?: (info: { threadId: string }) => void;
+  onHostCall?: (method: string, input: unknown) => unknown;
 }
 
 async function createE2EHarness(opts: E2EHarnessOptions) {
@@ -267,6 +269,8 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
     agentSkillIds: ['aif-chat', 'aif-scout'],
     experimental_hostEntry: true,
     experimental_callHostRpc: async ({ method, input }) => {
+      const override = opts.onHostCall?.(method, input);
+      if (override !== undefined) return override as never;
       return await hostHarness.experimental_call(method as never, input as never);
     },
   });
@@ -1433,6 +1437,46 @@ for (const refusal of [
     assert.equal(switched.block.providerMessage, undefined);
   });
 }
+
+test('E2E skill not found: the cycle stops with the skill and the place, without retries, and goes on after a manual retry', async (t) => {
+  const { repoDir, cleanup } = await createTempGitRepo();
+  let missing = true;
+  const env = await createE2EHarness({
+    t,
+    repoDir,
+    tmpRootCleanup: cleanup,
+    // The machine that runs the tests may have the skill in its home folder.
+    onHostCall: (method) => (method === 'resolveSkillFile' && missing ? { path: null } : undefined),
+    onSpawn: () => ({ kind: 'stay_active' }),
+  });
+  await env.rpc('setHandoffSettings', { projectId: env.projectId, scope: 'project', patch: { autoMode: true, explore: false, planMode: 'full' } });
+  await env.rpc('enableHandoff', { threadId: env.defaultThreadId, previous: null });
+  await env.pushUserTurn('Implement feature');
+  const blocked = await env.waitForStatus((v) => v?.status === 'blocked_external');
+  assert.equal(blocked.status, 'blocked_external', JSON.stringify(env.logMessages.slice(-20)));
+  assert.equal(blocked.block.errorCategory, 'skill_not_found');
+  assert.equal(blocked.block.retryAfter, null);
+  const guidance = handoffBlockGuidance(blocked.block);
+  assert.equal(guidance.title, 'Скилл не найден');
+  assert.match(guidance.summary, /«aif-plan»/);
+  assert.ok(guidance.summary.includes(repoDir), guidance.summary);
+
+  const service = env.h.harness.behavior.runService('aif-handoff-coordinator');
+  t.after(async () => {
+    service.controller.abort();
+    await service.done;
+  });
+  await new Promise((r) => setTimeout(r, 500));
+  const still = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  assert.equal(still.status, 'blocked_external');
+  assert.equal(env.spawnedCalls.length, 0);
+
+  missing = false;
+  await env.rpc('handoffTaskEvent', { threadId: env.defaultThreadId, taskId: still.id, revision: still.revision, event: 'retry_from_blocked' });
+  await env.waitForStatus(() => env.spawnedCalls.length > 0);
+  assert.equal(env.spawnedCalls.length, 1);
+  assert.match(env.spawnedCalls[0]!.agentOnlyText, /read \.codex\/skills\/aif-plan\/SKILL\.md/);
+});
 
 test('E2E linked skills: the planner gets the text of a skill behind a link into the shared folder', async (t) => {
   const { tmpRoot, repoDir, cleanup } = await createTempGitRepo();

@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { getActiveStageAbortController } from "../agent/stageAbort.js";
+import { skillNotFoundError } from "./skill-not-found.js";
 import { findTaskById } from "../data/index.js";
 import { getTaskAttempt } from "../data/taskAttempts.js";
 import { normalizeBindingRootKey, type PathFlavor } from "./bindings.js";
@@ -1366,6 +1367,7 @@ export function createBbRuntimeAdapter(
   }
 
   async function buildPromptInput(input: {
+    taskId: string;
     runInput: RuntimeRunInput;
     deps: BbRuntimeAdapterDeps;
     taskCtx: TaskThreadContext;
@@ -1466,12 +1468,12 @@ export function createBbRuntimeAdapter(
         }
 
         if (!resolved?.path) {
-          throw new RuntimeExecutionError(
-            `Skill "${leadingSkill.skillName}" is not registered natively for provider "${input.providerInfo.id}" and no SKILL.md fallback was resolved`,
-            undefined,
-            "model_not_found",
-            { adapterCode: "bb_skill_not_found" },
-          );
+          throw skillNotFoundError({
+            taskId: input.taskId,
+            skill: leadingSkill.skillName,
+            providerId: input.providerInfo.id,
+            root,
+          });
         }
 
         writeHandoffLog("debug", LOG_PREFIX, "Selected SKILL.md agent-only fallback", {
@@ -2924,6 +2926,7 @@ export function createBbRuntimeAdapter(
     const ctx = await resolveContextAndSelection(runInput, deps, iteration);
     const marker = `aifh_${randomUUID().replaceAll("-", "")}`;
     const promptInput = await buildPromptInput({
+      taskId: ctx.taskId,
       runInput,
       deps,
       taskCtx: ctx.taskCtx,

@@ -66,6 +66,8 @@ import {
 import { getDb, unbindDb } from "../lib/handoff-core/shared/db.ts";
 import { tasks } from "../lib/handoff-core/shared/schema.ts";
 import { resolveSkillFile } from "../src/project/reader.ts";
+import { skillNotFoundError, withSkillNotFoundReason } from "../lib/handoff-core/seam/skill-not-found.ts";
+import { StageManualBlockError } from "../lib/handoff-core/agent/stageErrorHandler.ts";
 
 const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
 
@@ -7332,6 +7334,29 @@ test("Start by thread: a retry of the starting message continues its interview",
   const row = sqlite.prepare("SELECT grilling_request_id AS req, grilling_turn_ids_json AS turns FROM aifh_thread_bridge_state WHERE parent_thread_id = ?").get(id) as { req: string; turns: string };
   assert.equal(row.req, "req_retry");
   assert.deepEqual(JSON.parse(row.turns), ["turn_1", "turn_2"]);
+});
+
+test("Skill not found: only this failure of this task gets its own reason, once", () => {
+  const input = { skill: "aif-plan", providerId: "claude-code", root: "/work/app" };
+  const other = new RuntimeExecutionError("no such model", undefined, "model_not_found", { adapterCode: "bb_provider_not_found" });
+  skillNotFoundError({ taskId: "t1", ...input });
+  assert.equal(withSkillNotFoundReason("t1", other), other, "another failure keeps its own error");
+
+  const err = skillNotFoundError({ taskId: "t1", ...input });
+  const wrapped = new Error("Runtime request failed", { cause: err });
+  assert.equal(withSkillNotFoundReason("t2", wrapped), wrapped, "another task");
+  const own = withSkillNotFoundReason("t1", wrapped);
+  assert.ok(own instanceof StageManualBlockError);
+  assert.match(own.message, /«aif-plan».*«claude-code».*«\/work\/app».*trustedAifDirs/s);
+  assert.equal(withSkillNotFoundReason("t1", wrapped), wrapped, "the reason is used once");
+
+  const nested = Object.assign(new StageManualBlockError("Verify remediation failed."), { cause: skillNotFoundError({ taskId: "t1", ...input, skill: "aif-fix" }) });
+  const step = withSkillNotFoundReason("t1", nested);
+  assert.ok(step instanceof StageManualBlockError);
+  assert.match(step.blockedReason, /^Скилл не найден: «aif-fix».*незавершённые правки/s);
+  skillNotFoundError({ taskId: "t1", ...input });
+  const unrelated = new StageManualBlockError("Verify remediation failed.");
+  assert.equal(withSkillNotFoundReason("t1", unrelated), unrelated, "an old reason does not rename another pause");
 });
 
 async function runUnlistedModelCall(

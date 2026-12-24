@@ -42,6 +42,7 @@ import { listCallsForTask, type HandoffBlockInfo as RuntimeCallBlockInfo, type R
 import { assertCurrentBranch, getGitStatus } from '../../lib/handoff-core/seam/host-git.ts';
 import { getProjectConfigRefusal } from '../../lib/handoff-core/seam/host-config.ts';
 import type { HwaProjectConfig, HwaResult } from '../../lib/handoff-core/seam/host-contract.ts';
+import { SKILL_NOT_FOUND_PREFIX } from '../../lib/handoff-core/seam/skill-not-found.ts';
 import { AIF_CONFIG_REFUSED } from '../../lib/handoff-core/seam/trusted-aif-dir.ts';
 import type { HandoffThreadBridgeView } from '../../lib/handoff-core/seam/thread-bridge.ts';
 import { looksLikeFullPlanUpdate } from '../../lib/handoff-core/shared/attachments.ts';
@@ -1549,6 +1550,8 @@ export async function buildHandoffBlockInfo(input: {
   const mappedCallBlock = parsedCallBlock ? mapCallBlockCategory(parsedCallBlock) : 'unknown';
   if (branchKind) {
     errorCategory = branchKind;
+  } else if (blockedReason.startsWith(SKILL_NOT_FOUND_PREFIX)) {
+    errorCategory = 'skill_not_found';
   } else if (blockedReason.startsWith('Verify stage returned a blocking gate result')) {
     errorCategory = 'verify_blocking_gate';
   } else if (blockedReason.startsWith('Verify stage did not return a valid final aif-gate-result')) {
