@@ -153,6 +153,7 @@ export interface SpawnedCallRecord {
 export type SpawnOutcome =
   | { kind: 'complete'; text: string }
   | { kind: 'rate_limit_429'; message?: string }
+  | { kind: 'provider_error'; detail: string; errorInfo: { category: string; httpStatusCode: number | null; providerCode: string | null } }
   | { kind: 'stay_active' };
 
 export interface E2EHarnessOptions {
@@ -511,6 +512,25 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
             status: 'failed',
             error: { message: outcome.message ?? 'HTTP 429 Too Many Requests' },
           },
+        },
+      );
+    } else if (outcome.kind === 'provider_error') {
+      childStatus = 'error';
+      displayStatus = 'error';
+      events.push(
+        {
+          seq: 3,
+          threadId: childId,
+          type: 'provider/error',
+          scope: { kind: 'turn', turnId: tId },
+          data: { message: 'Provider error', detail: outcome.detail, errorInfo: outcome.errorInfo },
+        },
+        {
+          seq: 4,
+          threadId: childId,
+          type: 'turn/completed',
+          scope: { kind: 'turn', turnId: tId },
+          data: { status: 'failed' },
         },
       );
     } else {
@@ -1344,6 +1364,75 @@ test('E2E Scenario 4: dirty_worktree -> handoffRecoveryFix -> auto retry, then H
   assert.equal(implSpawns[1]!.providerId, 'anthropic');
   assert.equal(implSpawns[1]!.model, 'claude-coder');
 });
+
+// ---------------------------------------------------------------------------
+// Unlisted model: BB decides, a refusal stops the task without a retry loop
+// ---------------------------------------------------------------------------
+
+for (const refusal of [
+  {
+    name: 'the provider does not know the model',
+    errorInfo: { category: 'bad-request', httpStatusCode: 404, providerCode: null },
+    errorCategory: 'model_not_found',
+    spawns: 1,
+  },
+  {
+    name: 'the provider fails without saying why',
+    errorInfo: { category: 'unknown', httpStatusCode: null, providerCode: 'other' },
+    errorCategory: 'unknown',
+    spawns: 2,
+  },
+]) {
+  test(`E2E unlisted model: ${refusal.name} -> blocked_external with the BB reason, ${refusal.spawns} spawn(s), no auto retry`, async (t) => {
+    const { repoDir, cleanup } = await createTempGitRepo();
+    const detail = "There's an issue with the selected model (claude-unlisted-9). It may not exist.";
+    const env = await createE2EHarness({
+      t,
+      repoDir,
+      tmpRootCleanup: cleanup,
+      onSpawn: () => ({ kind: 'provider_error', detail, errorInfo: refusal.errorInfo }),
+    });
+    const planner = { providerId: 'anthropic', model: 'claude-unlisted-9', reasoningLevel: null, serviceTier: null };
+    const saved = await env.rpc('setHandoffSettings', {
+      projectId: env.projectId,
+      scope: 'project',
+      patch: { autoMode: true, explore: false, planMode: 'full', planner },
+    });
+    assert.equal(saved.effective.planner.model, 'claude-unlisted-9');
+
+    await env.rpc('enableHandoff', { threadId: env.defaultThreadId, previous: null });
+    await env.pushUserTurn('Implement feature');
+    if (refusal.spawns > 1) {
+      // The repeat is taken by the coordinator's poll, which the harness does not run by itself.
+      await env.waitForStatus((v) => v?.completedSources?.some((s: any) => s.state === 'failed'));
+      const service = env.h.harness.behavior.runService('aif-handoff-coordinator');
+      t.after(async () => {
+        service.controller.abort();
+        await service.done;
+      });
+    }
+    const blocked = await env.waitForStatus((v) => v?.status === 'blocked_external');
+    assert.equal(blocked.status, 'blocked_external', JSON.stringify(env.logMessages.slice(-20)));
+    assert.equal(blocked.block.errorCategory, refusal.errorCategory);
+    assert.equal(blocked.block.retryAfter, null);
+    assert.equal(blocked.block.canSwitchModel, true);
+    assert.equal(blocked.block.providerMessage, `Provider error: ${detail}`);
+
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal((await env.rpc('handoffStatus', { threadId: env.defaultThreadId })).status, 'blocked_external');
+    assert.deepEqual(env.spawnedCalls.map((c) => c.model), Array(refusal.spawns).fill('claude-unlisted-9'));
+
+    // The refusal belongs to that model: once the role is switched, it is no longer the reason to show.
+    await env.rpc('setHandoffSettings', {
+      projectId: env.projectId,
+      scope: 'project',
+      patch: { planner: { ...planner, model: 'claude-unlisted-10' } },
+    });
+    const switched = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+    assert.equal(switched.status, 'blocked_external');
+    assert.equal(switched.block.providerMessage, undefined);
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Scenario 5: rework in new session + confirmed Stop with 500 -> idle/idle

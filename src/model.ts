@@ -310,6 +310,8 @@ export const handoffBlockInfoSchema = z.object({
   }).nullable(),
   hungCommand: z.string().nullable(),
   gateBlockers: z.array(handoffBlockGateBlockerSchema),
+  /** What BB or the provider answered, redacted: `blockedReason` names only the kind of failure. */
+  providerMessage: z.string().optional(),
 });
 export type HandoffBlockInfo = z.infer<typeof handoffBlockInfoSchema>;
 

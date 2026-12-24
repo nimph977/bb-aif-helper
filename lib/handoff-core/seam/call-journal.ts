@@ -58,6 +58,7 @@ export interface BbFailure {
   resetAt?: string | null;
   rateLimits?: ProviderRateLimitState | null;
   message: string;
+  detail?: string | null;
   seq?: number | null;
 }
 
@@ -1494,6 +1495,7 @@ export function reduceCallEvents(
             willRetry: event.data.willRetry ?? null,
             rateLimits: state.latestRateLimits,
             message: event.data.message,
+            detail: event.data.detail ?? null,
             seq: event.seq,
           });
         }
@@ -1591,6 +1593,7 @@ export function reduceCallEvents(
                 event.data.error?.message ??
                 priorTurnError?.message ??
                 `Turn ${event.data.status}`,
+              detail: priorTurnError?.detail ?? null,
               seq: event.seq,
             });
           }

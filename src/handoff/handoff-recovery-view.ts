@@ -304,11 +304,14 @@ function branchSummary(block: HandoffBlockInfo): string {
 
 export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuidance {
   const roleLabel = roleNames[block.failedRole];
-  const localizedSummary = localizeHandoffBlockedReason(
+  const localizedReason = localizeHandoffBlockedReason(
     block.blockedReason,
     block.errorCategory,
     block,
   );
+  const localizedSummary = block.providerMessage
+    ? `${localizedReason} Ответ BB: ${block.providerMessage}`
+    : localizedReason;
   const base = {
     errorCategory: block.errorCategory,
     roleLabel,

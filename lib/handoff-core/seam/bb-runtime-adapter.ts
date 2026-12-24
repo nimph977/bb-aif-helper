@@ -421,6 +421,8 @@ export function mapBbFailureToRuntimeError(
     providerId?: string;
     runtimeId?: string;
     nowMs?: number;
+    /** The model is absent from the BB catalog, so an unexplained failure may be the model itself. */
+    modelUnlisted?: boolean;
   },
 ): { error: RuntimeExecutionError; blockInfo: HandoffBlockInfo } {
   const nowMs = options?.nowMs ?? Date.now();
@@ -487,6 +489,15 @@ export function mapBbFailureToRuntimeError(
     category = mapped.category;
     manualHold = mapped.manualHold;
     adapterCode = failure.providerCode ?? `bb_${failure.providerCategory}`;
+    if (
+      options?.modelUnlisted &&
+      failure.providerCategory === "unknown" &&
+      httpStatus == null &&
+      category === "transport"
+    ) {
+      // `transport` is retried with backoff without a limit; `unknown` stops after a bounded number of attempts.
+      category = "unknown";
+    }
   } else if (httpStatus != null) {
     if (httpStatus === 403 && PERMISSION_CODES.has(codeLower)) {
       category = "permission";
@@ -550,10 +561,16 @@ export function mapBbFailureToRuntimeError(
     },
   };
 
-  const safeMessage =
+  const baseMessage =
     failure.message && failure.message.trim().length > 0
       ? failure.message.trim()
       : `BB runtime ${failure.op} failed (${category})`;
+  // BB puts the provider's own words into `detail` and a generic title into `message`.
+  const detail = failure.detail?.trim() ?? "";
+  const safeMessage =
+    detail && !baseMessage.includes(detail) && (category === "model_not_found" || category === "unknown")
+      ? `${baseMessage}: ${detail}`
+      : baseMessage;
 
   const error = new RuntimeExecutionError(safeMessage, options?.cause, category, metadata);
   const blockInfo: HandoffBlockInfo = {
@@ -946,6 +963,7 @@ export function createBbRuntimeAdapter(
     providerInfo: ProviderInfo;
     canonicalModel: string;
     explicitModel: string | null;
+    modelUnlisted: boolean;
     reasoningLevel: string | null;
     serviceTier: string | null;
     permissionMode: "accept-edits" | "auto" | "full" | undefined;
@@ -1239,17 +1257,20 @@ export function createBbRuntimeAdapter(
     }
 
     let matchedModel: ProviderModelEntry | undefined;
+    let modelUnlisted = false;
     if (requestedModel) {
       matchedModel = allModels.find(
         (m) => m.id === requestedModel || m.model === requestedModel,
       );
       if (!matchedModel && allModels.length > 0) {
-        throw new RuntimeExecutionError(
-          `Model "${requestedModel}" is not supported by BB provider "${selectedProviderId}"`,
-          undefined,
-          "model_not_found",
-          { adapterCode: "bb_model_not_found" },
-        );
+        // The catalog is not exhaustive: BB accepts models it does not list, so BB decides.
+        modelUnlisted = true;
+        writeHandoffLog("warn", LOG_PREFIX, "Model is not in the BB catalog; sending it as configured", {
+          taskId,
+          workflowKind,
+          providerId: selectedProviderId,
+          model: requestedModel,
+        });
       }
     } else {
       matchedModel = allModels.find((m) => m.isDefault) ?? allModels[0];
@@ -1336,6 +1357,7 @@ export function createBbRuntimeAdapter(
       providerInfo,
       canonicalModel,
       explicitModel,
+      modelUnlisted,
       reasoningLevel: explicitReasoning,
       serviceTier: explicitServiceTier,
       permissionMode,
@@ -1885,6 +1907,7 @@ export function createBbRuntimeAdapter(
     initialState: CallReducerState;
     explicitModel: string | null;
     canonicalModel: string;
+    modelUnlisted?: boolean;
     explicitServiceTier: string | null;
     providerId: string;
     startedAtMs: number;
@@ -2048,6 +2071,7 @@ export function createBbRuntimeAdapter(
         providerId: input.providerId,
         runtimeId: runInput.runtimeId,
         nowMs: nowFn(),
+        modelUnlisted: input.modelUnlisted,
       });
       writeHandoffLog("warn", LOG_PREFIX, "BB child execution failed", {
         callId: call.callId,
@@ -3195,6 +3219,7 @@ export function createBbRuntimeAdapter(
               initialState: reducerInit,
               explicitModel: ctx.explicitModel,
               canonicalModel: ctx.canonicalModel,
+              modelUnlisted: ctx.modelUnlisted,
               explicitServiceTier: ctx.serviceTier,
               providerId: ctx.providerId,
               startedAtMs,
@@ -3286,6 +3311,7 @@ export function createBbRuntimeAdapter(
       initialState: reducerInit,
       explicitModel: ctx.explicitModel,
       canonicalModel: ctx.canonicalModel,
+      modelUnlisted: ctx.modelUnlisted,
       explicitServiceTier: ctx.serviceTier,
       providerId: ctx.providerId,
       startedAtMs,

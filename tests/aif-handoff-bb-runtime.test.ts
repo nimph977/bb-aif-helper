@@ -7333,3 +7333,235 @@ test("Start by thread: a retry of the starting message continues its interview",
   assert.equal(row.req, "req_retry");
   assert.deepEqual(JSON.parse(row.turns), ["turn_1", "turn_2"]);
 });
+
+async function runUnlistedModelCall(
+  t: test.TestContext,
+  opts: {
+    model?: string;
+    reasoningLevel?: string;
+    serviceTier?: string;
+    spawnError?: unknown;
+    sendError?: unknown;
+    resume?: boolean;
+    turn?: (threadId: string, marker: string) => ThreadEventRow[];
+  } = {},
+) {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const model = opts.model ?? "claude-unlisted-9";
+  const spawned: Array<Parameters<BbRuntimeSdk["threads"]["spawn"]>[0]> = [];
+  const sent: Array<Parameters<BbRuntimeSdk["threads"]["send"]>[0]> = [];
+  const warnings: string[] = [];
+  setHandoffLogSink({ debug() {}, info() {}, warn: (msg) => void warnings.push(String(msg)), error() {} });
+  t.after(() => setHandoffLogSink({ debug() {}, info() {}, warn() {}, error() {} }));
+  const events = new Map<string, ThreadEventRow[]>();
+  const thread = (id: string) =>
+    makeThreadResponse({
+      id,
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_1",
+      environmentId: "env_1",
+      providerId: "claude-code",
+      status: events.get(id)?.some((e) => e.type === "turn/completed" && e.data.status === "failed") ? "error" : "idle",
+      runtime: threadRuntime("idle"),
+    });
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [
+        makeProvider("claude-code", {
+          capabilities: { supportsServiceTier: true },
+          reasoningLevels: ["medium", "xhigh"].map((id) => ({ id, label: id, description: id })),
+          serviceTiers: [{ id: "fast", label: "Fast" }],
+        }),
+      ],
+      models: async () => {
+        const res = makeModelsResponse("claude-listed-canonical", { reasoningEfforts: ["medium"], serviceTiers: ["flex"] });
+        return { ...res, models: res.models.map((m) => ({ ...m, id: "claude-listed" })) };
+      },
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        spawned.push(structuredClone(args));
+        if (opts.spawnError) throw opts.spawnError;
+        const id = `thr_unlisted_${spawned.length}`;
+        const marker = extractMarkerFromSpawnInput(args.input as Array<{ type: string; text?: string }>)!;
+        events.set(
+          id,
+          (opts.turn ?? unlistedTurn(args.model!))(id, marker),
+        );
+        return thread(id);
+      },
+      send: async (args) => {
+        sent.push(structuredClone(args));
+        throw opts.sendError ?? new Error("unexpected send");
+      },
+      get: async ({ threadId }) => thread(threadId),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => stopOk(),
+      events: { list: async (args) => queryMockEvents(events.get(args.threadId) ?? [], args) },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 5,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_1",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({
+      providerId: "claude-code",
+      model,
+      reasoningLevel: opts.reasoningLevel,
+      serviceTier: opts.serviceTier,
+    }),
+  });
+  const input = {
+    runtimeId: "claude-code",
+    providerId: "claude-code",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "planner",
+    prompt: "Plan",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_unlisted" },
+  };
+  const settle = (run: Promise<{ outputText?: string; sessionId?: string | null }>) =>
+    run.then(
+      (result) => ({ result, error: null }),
+      (error: RuntimeExecutionError) => ({ result: null, error }),
+    );
+  let outcome = await settle(adapter.run(input));
+  if (opts.resume) {
+    const sessionId = outcome.result!.sessionId!;
+    outcome = await settle(adapter.run({ ...input, resume: true, sessionId }));
+  }
+  const calls = sqlite
+    .prepare("SELECT state, model, block_info_json FROM aifh_runtime_calls ORDER BY rowid")
+    .all() as Array<{ state: string; model: string; block_info_json: string | null }>;
+  return { ...outcome, spawned, sent, warnings: warnings.filter((w) => w.includes("not in the BB catalog")), calls };
+}
+
+function unlistedTurn(reportedModel: string, extra: (threadId: string) => ThreadEventRow[] = () => []) {
+  return (threadId: string, marker: string): ThreadEventRow[] => [
+    evRequested(threadId, 1, {
+      requestId: "req_1",
+      marker,
+      execution: {
+        model: reportedModel,
+        reasoningLevel: "medium",
+        serviceTier: "default",
+        permissionMode: "auto",
+        source: "client/thread/start",
+      },
+    }),
+    evAccepted(threadId, 2, "req_1", "turn_1"),
+    ...extra(threadId),
+    evAgentMessage(threadId, 8, "turn_1", "Planned"),
+    evTurnCompleted(threadId, 9, "turn_1", "completed"),
+  ];
+}
+
+function failedTurn(category: "bad-request" | "unknown", httpStatusCode: number | null) {
+  return (threadId: string, marker: string): ThreadEventRow[] => {
+    const error = evProviderError(threadId, 3, "turn_1", { category, httpStatusCode, message: "Provider error" });
+    return [
+      evRequested(threadId, 1, { requestId: "req_1", marker }),
+      evAccepted(threadId, 2, "req_1", "turn_1"),
+      { ...error, data: { ...error.data, detail: "It may not exist" } } as ThreadEventRow,
+      evTurnCompleted(threadId, 4, "turn_1", "failed"),
+    ];
+  };
+}
+
+test("Unlisted model: goes to BB as configured with a warning; effort and tier are checked against the provider", async (t) => {
+  // Neither value is offered by the listed model, both are offered by the provider.
+  const res = await runUnlistedModelCall(t, { reasoningLevel: "xhigh", serviceTier: "fast" });
+  assert.equal(res.error, null);
+  assert.equal(res.result?.outputText, "Planned");
+  assert.equal(res.spawned.length, 1);
+  assert.equal(res.spawned[0]!.model, "claude-unlisted-9");
+  assert.equal(res.spawned[0]!.reasoningLevel, "xhigh");
+  assert.equal(res.spawned[0]!.serviceTier, "fast");
+  assert.equal(res.spawned[0]!.executionInputSources?.model, "explicit");
+  assert.equal(res.calls[0]!.model, "claude-unlisted-9");
+  assert.equal(res.warnings.length, 1);
+  assert.match(res.warnings[0]!, /claude-unlisted-9/);
+});
+
+test("Unlisted model: an effort or tier the provider does not have is still refused before spawn", async (t) => {
+  const effort = await runUnlistedModelCall(t, { reasoningLevel: "ultra" });
+  assert.equal(effort.error?.adapterCode, "bb_unsupported_reasoning_level");
+  assert.equal(effort.spawned.length, 0);
+  const tier = await runUnlistedModelCall(t, { serviceTier: "flex" });
+  assert.equal(tier.error?.adapterCode, "bb_unsupported_service_tier");
+  assert.equal(tier.spawned.length, 0);
+});
+
+test("Listed model: still goes by its canonical name, checked against its own efforts, without a warning", async (t) => {
+  const ok = await runUnlistedModelCall(t, { model: "claude-listed", reasoningLevel: "medium" });
+  assert.equal(ok.error, null);
+  assert.equal(ok.spawned[0]!.model, "claude-listed-canonical");
+  assert.equal(ok.warnings.length, 0);
+  const refused = await runUnlistedModelCall(t, { model: "claude-listed", reasoningLevel: "xhigh" });
+  assert.equal(refused.error?.adapterCode, "bb_unsupported_reasoning_level");
+  assert.equal(refused.spawned.length, 0);
+});
+
+test("Unlisted model: a silent substitution is caught by the reported model and by the fallback event", async (t) => {
+  const drift = await runUnlistedModelCall(t, { turn: unlistedTurn("claude-other") });
+  assert.equal(drift.error?.category, "model_not_found");
+  assert.match(drift.error!.message, /"claude-unlisted-9" mismatched reported model "claude-other"/);
+
+  const fallback = await runUnlistedModelCall(t, {
+    turn: unlistedTurn("claude-unlisted-9", (threadId) => [
+      {
+        id: `ev_${threadId}_3`,
+        threadId,
+        seq: 3,
+        createdAt: 10_003,
+        scope: { kind: "turn", turnId: "turn_1" },
+        type: "provider/modelFallback",
+        data: {
+          providerThreadId: "prov_thr_1",
+          originalModel: "claude-unlisted-9",
+          fallbackModel: "claude-other",
+          reason: "provider",
+          message: "Switched",
+        },
+      } as ThreadEventRow,
+    ]),
+  });
+  assert.equal(fallback.error?.category, "model_not_found");
+  assert.match(fallback.error!.message, /fell back from "claude-unlisted-9" to "claude-other"/);
+});
+
+test("Unlisted model: a BB refusal at spawn, at send or in the turn is non-retryable and keeps the BB reason", async (t) => {
+  const refusal = () => Object.assign(new Error("Unknown model claude-unlisted-9"), { status: 400, code: "invalid_request" });
+  const spawn = await runUnlistedModelCall(t, { spawnError: refusal() });
+  const send = await runUnlistedModelCall(t, { resume: true, sendError: refusal() });
+  assert.equal(send.sent[0]?.model, "claude-unlisted-9");
+  for (const res of [spawn, send]) {
+    assert.equal(res.error?.category, "model_not_found");
+    assert.equal(res.spawned.length, 1);
+    assert.equal(res.calls.at(-1)!.state, "failed");
+    assert.match(JSON.parse(res.calls.at(-1)!.block_info_json!).message, /Unknown model claude-unlisted-9/);
+  }
+
+  const turn = await runUnlistedModelCall(t, { turn: failedTurn("bad-request", 404) });
+  assert.equal(turn.error?.category, "model_not_found");
+  assert.equal(turn.error?.message, "Provider error: It may not exist");
+});
+
+test("Unlisted model: an unexplained provider failure is not retried as transport; a listed model keeps the old class", async (t) => {
+  const unlisted = await runUnlistedModelCall(t, { turn: failedTurn("unknown", null) });
+  assert.equal(unlisted.error?.category, "unknown");
+  assert.equal(unlisted.error?.message, "Provider error: It may not exist");
+  const listed = await runUnlistedModelCall(t, { model: "claude-listed", turn: failedTurn("unknown", null) });
+  assert.equal(listed.error?.category, "transport");
+  assert.equal(listed.error?.message, "Provider error");
+});

@@ -45,6 +45,7 @@ import type { HwaProjectConfig, HwaResult } from '../../lib/handoff-core/seam/ho
 import { AIF_CONFIG_REFUSED } from '../../lib/handoff-core/seam/trusted-aif-dir.ts';
 import type { HandoffThreadBridgeView } from '../../lib/handoff-core/seam/thread-bridge.ts';
 import { looksLikeFullPlanUpdate } from '../../lib/handoff-core/shared/attachments.ts';
+import { redactProviderText } from '../../lib/handoff-core/shared/runtimeLimitUtils.ts';
 import { resolveTaskPermissions } from '../../lib/handoff-core/shared/stateMachine.ts';
 
 export const ACTIVE_PIPELINE_STATUSES = [
@@ -1596,6 +1597,19 @@ export async function buildHandoffBlockInfo(input: {
     errorCategory = 'transport';
   }
 
+  // The attempt id is cleared by the time a task is blocked. The reason is shown only while the newest call
+  // of the task is the failed one and the role still has the same model: an older refusal would mislead.
+  const providerMessage =
+    latestCall &&
+    latestCall === calls.at(-1) &&
+    latestCall.model === stageResolution.selection?.model &&
+    mappedCallBlock === errorCategory &&
+    (errorCategory === 'model_not_found' ||
+      (errorCategory === 'unknown' && blockedReason.startsWith('Этап «'))) &&
+    parsedCallBlock?.message
+      ? redactProviderText(parsedCallBlock.message)
+      : undefined;
+
   let dirtyFiles: DirtyFileEntry[] = [];
   let branch: { expected: string; actual: string | null } | null = null;
   const gitRoot = task.worktreePath ?? projectRoot;
@@ -1654,6 +1668,7 @@ export async function buildHandoffBlockInfo(input: {
     branch,
     hungCommand: null,
     gateBlockers,
+    ...(providerMessage ? { providerMessage } : {}),
   });
 }
 
