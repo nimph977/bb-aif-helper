@@ -1,13 +1,13 @@
 --- a/packages/agent/src/subagents/planChecker.ts
 +++ b/lib/handoff-core/agent/subagents/planChecker.ts
-@@ -17,24 +17,85 @@ export function hasChecklistItems(text: string): boolean {
+@@ -17,24 +17,85 @@
    return /^\s*[-*]\s+\[(?: |x|X)\]\s+/m.test(text);
  }
  
 +const TASKS_SECTION_RE =
 +  /^#{1,6}\s+(?:Tasks|Task List|Implementation Tasks|Задачи|План выполнения)\s*$/i;
 +const NON_TASK_SECTION_RE =
-+  /^#{1,6}\s+(?:Settings|Original Request|Roadmap Linkage|Research Context|Requirements Reconciliation|Commit Plan|Настройки|План коммитов)\s*$/i;
++  /^#{1,6}\s+(?:Settings|Original Request|Roadmap Linkage|Research Context|Requirements Reconciliation|Commit Plan|Настройки|План коммитов|(?:Tests after the cycle|Тесты после цикла)\s*:?\s*#*)\s*$/i;
 +
 +function computeConvertibleLineIndexes(text: string): Set<number> {
 +  const lines = text.split("\n");
@@ -94,7 +94,7 @@
  }
  
  /** Check if the plan already uses checklist format throughout. */
-@@ -54,7 +115,7 @@ export async function runPlanChecker(taskId: string, projectRoot: string): Promi
+@@ -54,7 +115,7 @@
    // Same branch-restore contract as implementer/reviewer: must run before any
    // repo read or plan persist. BranchIsolationError → blocked_external.
    if (task.branchName && !task.isFix) {
@@ -103,7 +103,7 @@
        projectRoot,
        taskId,
        persistedBranchName: task.branchName,
-@@ -82,7 +143,7 @@ export async function runPlanChecker(taskId: string, projectRoot: string): Promi
+@@ -82,7 +143,7 @@
          { taskId, convertedItems: convertible },
          "Converted plain bullets to checkboxes locally — skipping plan-checker agent",
        );
@@ -112,7 +112,7 @@
          taskId,
          planText: locallyConverted,
          projectRoot,
-@@ -125,7 +186,7 @@ Requirements:
+@@ -125,7 +186,7 @@
  
    // Post-run drift check: subagent must not have switched HEAD.
    if (task.branchName && !task.isFix) {
@@ -121,7 +121,7 @@
    }
  
    const normalizedPlan = normalizeMarkdownFence(resultText);
-@@ -153,7 +214,7 @@ Requirements:
+@@ -153,7 +214,7 @@
      const fallback = convertBulletsToCheckboxes(task.plan);
      if (hasChecklistItems(fallback)) {
        log.info({ taskId }, "Local fallback conversion succeeded — saving converted plan");
@@ -130,7 +130,7 @@
          taskId,
          planText: fallback,
          projectRoot,
-@@ -168,7 +229,7 @@ Requirements:
+@@ -168,7 +229,7 @@
      return;
    }
  

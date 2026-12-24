@@ -11,6 +11,7 @@ import {
   formatWorkspaceChangeEvidenceForPrompt,
   type WorkspaceChangeEvidence,
 } from "../../seam/checklist-sync-guard.js";
+import { rememberTestsAfterCycle } from "../../seam/tests-after-cycle.js";
 import { verifyReworkFindings } from "../../seam/verify-closure.js";
 import {
   findProjectById,
@@ -244,6 +245,8 @@ export async function runImplementer(taskId: string, projectRoot: string): Promi
   const cfg = await getProjectConfig(projectRoot);
   const canonicalPlan = await readCanonicalPlan(task, projectRoot);
   const selectedPlan = canonicalPlan ?? task.plan;
+  // Without a copy a rework is no first start: the coder may have changed the plan already.
+  rememberTestsAfterCycle(taskId, task.reworkRequested ? null : selectedPlan);
   const effectivePlanPath = task.isFix ? cfg.paths.fix_plan : task.planPath || cfg.paths.plan;
   const planSection = `@${effectivePlanPath}`;
   const layerComputation = selectedPlan

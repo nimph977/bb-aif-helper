@@ -36,6 +36,7 @@ import {
 } from "../lib/handoff-core/agent/subagents/planChecker.ts";
 import { runImplementer } from "../lib/handoff-core/agent/subagents/implementer.ts";
 import { runVerifier } from "../lib/handoff-core/agent/subagents/verifier.ts";
+import { parseTestsAfterCycle, rememberTestsAfterCycle, testsAfterCycle } from "../lib/handoff-core/seam/tests-after-cycle.ts";
 import { runReviewer } from "../lib/handoff-core/agent/subagents/reviewer.ts";
 import {
   createAutoReviewFindingId,
@@ -1819,6 +1820,234 @@ test("closure_after_second: a coder rework from Verify also gets the failing tes
   updateTaskStatus(task.id, "verify", {});
   await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
   assert.ok(prompts()[4]!.includes(`${CLOSURE_MARK} (check 4)`) && prompts()[4]!.includes("n.test.ts > sums"));
+});
+
+// ---------------------------------------------------------------------------
+// Tests the plan leaves for after the cycle
+// ---------------------------------------------------------------------------
+
+const SQL = "npm run test:sql -- --db max";
+const AFTER_RU = `## Тесты после цикла\n- Команда: \`${SQL}\`\n  Нужно: пароль тестовой базы\n  Запускает: шеф\n`;
+const planWith = (section: string) => `# Plan\n\n## Tasks\n- [ ] Task 1: Export endpoint\n\n${section}`;
+const left = (...commands: string[]) => ({ ...TESTS_OK, deferred: commands.map((command) => ({ command, reason: "needs a password" })) });
+const openIds = (prompt: string) => [...prompt.matchAll(/"id":"(V\d+)","finding"/g)].map((m) => m[1]);
+
+async function setupAfterCycle(t: test.TestContext, replies: MockReply[], maxFixAttempts = 0, section = AFTER_RU) {
+  const env = await setupClosureTask(t, replies, maxFixAttempts);
+  rememberTestsAfterCycle(env.task.id, planWith(section));
+  const held = () => assert.rejects(() => runVerifier(env.task.id, env.projectRoot), StageManualBlockError);
+  return { ...env, held, verify: () => runVerifier(env.task.id, env.projectRoot) };
+}
+
+test("tests after the cycle: the section is parsed in Russian and English, anything unclear is left out", () => {
+  assert.deepEqual(parseTestsAfterCycle(planWith(AFTER_RU)), [
+    { command: SQL, needs: "пароль тестовой базы", runBy: "шеф" },
+  ]);
+  const english = "### Tests after the cycle\r\n* Command: `a  b`\r\n  Needs: a VPN\r\n  Run by: the maintainer\r\n- [ ] Command: ``c``\r\n### Notes\r\n- Command: `d`";
+  assert.deepEqual(parseTestsAfterCycle(english), [
+    { command: "a  b", needs: "a VPN", runBy: "the maintainer" },
+    { command: "c" },
+  ]);
+  for (const broken of [
+    null,
+    undefined,
+    "",
+    "## Тесты после цикла",
+    "## Тесты после цикла\n- Команда: npm run sql",
+    "## Тесты после цикла\n- Команда: ``\n- Команда: ` `",
+    "## Тесты после цикла\n- Команда: `a` и `b`",
+    "## Тесты после цикла\n- Команда: `a` или что-то ещё",
+    "## Тесты после цикла\n- `a`\n  Нужно: база",
+    "## Тесты после цикла\n```\n- Команда: `a`\n```",
+    "```\n## Тесты после цикла\n- Команда: `a`\n",
+    "<!--\n## Тесты после цикла\n- Команда: `a`\n-->",
+    "## Тесты после циклов\n- Команда: `a`",
+    "Тесты после цикла\n- Команда: `a`",
+    "- Команда: `a`\n## Тесты после цикла\n## Дальше\n- Команда: `b`",
+  ]) assert.deepEqual(parseTestsAfterCycle(broken), [], String(broken));
+});
+
+test("tests after the cycle: plan-checker does not turn the section into checkboxes", () => {
+  for (const section of [AFTER_RU, "## Tests after the cycle\n- Command: `x`\n", "## Тесты после цикла:\n- Команда: `x`\n", "## Tests after the cycle ##\n- Command: `x`\n"]) {
+    const plan = `# Plan\n\n- [ ] Task 1: Export\n\n${section}`;
+    assert.equal(convertBulletsToCheckboxes(plan), plan);
+    assert.ok(isPlanAlreadyChecklist(plan));
+  }
+});
+
+for (const [name, tests] of [
+  ["in deferred", left(SQL)],
+  ["in deferred as plain text, spaced differently", { ...TESTS_OK, deferred: [`npm  run test:sql --  --db max`] }],
+  ["as a command without an exit code", { ...left(), commands: [...TESTS_OK.commands, { command: SQL, exit_code: null, summary: "not run: no password" }] }],
+  ["as a deferred command", { ...left(), commands: [...TESTS_OK.commands, { command: SQL, status: "deferred" }] }],
+  ["still in not_run", { ...TESTS_OK, not_run: [{ command: SQL, reason: "no password" }] }],
+  ["as a command that did not run", { ...TESTS_OK, commands: [...TESTS_OK.commands, { command: SQL, exit_code: null, status: "not_run" }] }],
+  ["as the only test of the project", { status: "passed", commands: [], not_run: [], deferred: [{ command: SQL }], no_tests: true }],
+  ["not mentioned at all", TESTS_OK],
+] as const) {
+  test(`tests after the cycle do not hold a full check and are named in the report: ${name}`, async (t) => {
+    const { task, prompts, verify } = await setupAfterCycle(t, [verifyPass({ tests })]);
+    await verify();
+    assert.ok(prompts()[0]!.includes("TESTS AFTER THE CYCLE") && prompts()[0]!.includes(JSON.stringify(SQL)));
+    const report = findTaskById(task.id)!.reviewComments!;
+    assert.ok(report.includes(`### Tests after the cycle`), report);
+    assert.ok(report.includes(`- \`${SQL}\`; needs: пароль тестовой базы; run by: шеф`), report);
+  });
+}
+
+for (const [name, tests, expected] of [
+  ["a command the plan does not list", left(SQL, "npm run e2e"), "npm run e2e"],
+  ["a longer command", left(`${SQL} --quick`), "tests_not_run"],
+  ["a different case", left(SQL.toUpperCase()), "tests_not_run"],
+  ["another test in not_run", { ...left(SQL), not_run: ["npm run e2e: no docker"] }, "npm run e2e: no docker"],
+  ["no word about not_run", { ...left(SQL), not_run: undefined }, "tests_not_run"],
+  ["no other test and no word about it", { status: "passed", commands: [], not_run: [], deferred: [{ command: SQL }], reason: "npm ci failed" }, "tests_not_run"],
+  ["a status that says something did not run", { ...left(SQL), status: "not_run", reason: "npm run e2e: no docker" }, "tests_not_run"],
+  ["a failing exit code inside deferred", { ...TESTS_OK, deferred: [{ command: SQL, exit_code: 1 }] }, SQL],
+  ["a failure count inside not_run", { ...TESTS_OK, not_run: [{ command: SQL, reason: "2 tests failed" }] }, SQL],
+  ["it failed next to 'the project has no tests'", { status: "none", no_tests: true, reason: "no other tests", commands: [{ command: SQL, exit_code: 1 }] }, SQL],
+  ["it ran and failed", { ...TESTS_OK, commands: [...TESTS_OK.commands, { command: SQL, exit_code: 1 }] }, SQL],
+  ["it ran and failed, but is called deferred", { ...left(SQL), commands: [...TESTS_OK.commands, { command: SQL, exit_code: 1 }] }, SQL],
+  ["it is not run, but has a failing exit code", { ...left(SQL), commands: [...TESTS_OK.commands, { command: SQL, exit_code: 1, status: "not_run" }] }, SQL],
+  ["it is listed as failing", { ...left(SQL), failed: [{ test: SQL }] }, SQL],
+  ["another test failed", { ...left(SQL), ...testsFailed("x.test.ts > one"), not_run: [] }, "x.test.ts > one"],
+] as const) {
+  test(`tests after the cycle: the stage is still held on checks 1 and 3: ${name}`, async (t) => {
+    const fullCheck = await setupAfterCycle(t, [verifyPass({ tests }), FIXED, verifyPass({ tests: left(SQL) })], 1);
+    // A section test that failed stays open until it passes, so the second check may be held too.
+    await fullCheck.verify().catch((err) => assert.ok(err instanceof StageManualBlockError));
+    const [, fix, second] = fullCheck.prompts();
+    assert.ok(fix!.startsWith("/aif-fix") && fix!.includes(expected));
+    const failed = expected === SQL;
+    assert.equal(second!.includes("They are mandatory now"), failed);
+    assert.equal(testsAfterCycle(fullCheck.task.id)[0]!.failed === true, failed, "forgotten only when Verify passes");
+  });
+  test(`tests after the cycle: the stage is still held on a closure check: ${name}`, async (t) => {
+    const alpha = () => verifyFail([blocker("a", "ALPHA")], { tests: left(SQL) });
+    const { held, verify, prompts } = await setupAfterCycle(t, [alpha(), alpha(), verifyPass({ closure: [closedItem("V1")], tests }), alpha()]);
+    for (let i = 0; i < 3; i += 1) await held();
+    await verify().catch((err) => assert.ok(err instanceof StageManualBlockError)); // a proven run may close it
+    assert.deepEqual(openIds(prompts()[2]!), ["V1"]);
+    assert.ok(openIds(prompts()[3]!).includes("V2") && !openIds(prompts()[3]!).includes("V1"));
+    assert.ok(prompts()[3]!.split("Listed findings")[1]!.includes(expected));
+  });
+}
+
+test("tests after the cycle: a test that failed is not closed by leaving it for later, only by a passing run", async (t) => {
+  const ran = (exit_code: number) => ({ ...TESTS_OK, commands: [...TESTS_OK.commands, { command: SQL, exit_code }] });
+  const alpha = verifyFail([blocker("a", "ALPHA")], { tests: left(SQL) });
+  const { held, verify, prompts, task } = await setupAfterCycle(t, [
+    alpha,
+    verifyPass({ tests: { ...ran(1), status: "failed", failed: [{ test: "rollback" }] } }), // V1 rollback, V2 the command
+    verifyPass({ closure: [closedItem("V1"), closedItem("V2")], tests: left(SQL) }), // nothing is proven; V3 no full run
+    verifyPass({ closure: [closedItem("V1"), closedItem("V2")], tests: ran(0) }),
+  ]);
+  for (let i = 0; i < 3; i += 1) await held();
+  await verify();
+  assert.deepEqual([2, 3].map((i) => openIds(prompts()[i]!)), [["V1", "V2"], ["V1", "V2", "V3"]]);
+  assert.ok(!prompts()[2]!.includes("Do not run them"), "the verifier has to run it now");
+  assert.equal(testsAfterCycle(task.id)[0]!.failed, undefined, "a passed Verify forgets the failure");
+  assert.ok(!findTaskById(task.id)!.reviewComments!.split("Check 4 covered")[1]!.includes("### Tests after the cycle"), "it ran and passed");
+});
+
+test("tests after the cycle: a failure of check 1 is not forgotten by check 2", async (t) => {
+  const failedBlocker = { id: "sql", kind: "test_failure", test: SQL, summary: "rollback is broken" };
+  for (const first of [
+    verifyPass({ tests: { ...TESTS_OK, commands: [...TESTS_OK.commands, { command: SQL, exit_code: 1 }] } }),
+    verifyFail([failedBlocker]),
+    verifyFail([{ ...failedBlocker, kind: "tests_not_run", summary: "ran it: 3 failed" }]),
+  ]) {
+    for (const second of [left(SQL), TESTS_OK]) {
+      const { held, prompts } = await setupAfterCycle(t, [first, verifyPass({ tests: second }), verifyPass()]);
+      await held();
+      await held();
+      await held();
+      assert.ok(prompts()[2]!.split("Listed findings")[1]!.includes("tests_not_run"));
+    }
+  }
+});
+
+test("tests after the cycle: a rework without a copy of the section does not take it from the changed plan", async (t) => {
+  const { task, projectRoot } = await setupClosureTask(t, [{ type: "ok", text: "Reworked" }], 0);
+  updateTaskStatus(task.id, "implementing", { reworkRequested: true, plan: planWith(AFTER_RU) });
+  await runImplementer(task.id, projectRoot);
+  assert.deepEqual(testsAfterCycle(task.id), []);
+});
+
+test("tests after the cycle: neither the fixer nor the list gets them, on full and closure checks alike", async (t) => {
+  const notRun = { id: "sql", kind: "tests_not_run", command: SQL, summary: "SQL tests were not run" };
+  const mixed = { ...left(SQL), reason: `${SQL} needs a password`, not_run: [{ command: "npm run e2e", reason: "no docker" }] };
+  const { verify, prompts, task } = await setupAfterCycle(t, [
+    verifyFail([blocker("a", "ALPHA"), notRun], { tests: mixed }), // 1
+    FIXED,
+    verifyFail([blocker("a", "ALPHA"), notRun], { tests: mixed }), // 2: V1 ALPHA, V2 no full run
+    FIXED,
+    verifyFail([notRun], { closure: [closedItem("V1")], tests: left(SQL) }), // 3
+  ], 2);
+  await verify();
+  assert.equal(prompts().length, 5);
+  for (const index of [1, 3]) {
+    assert.ok(prompts()[index]!.startsWith("/aif-fix"));
+    assert.ok(prompts()[index]!.includes("ALPHA") && prompts()[index]!.includes("npm run e2e"));
+    assert.ok(!prompts()[index]!.includes("test:sql"), prompts()[index]);
+  }
+  assert.deepEqual(openIds(prompts()[4]!), ["V1", "V2"]);
+  assert.ok(!prompts()[4]!.split("Listed findings")[1]!.includes("test:sql"));
+  assert.ok(findTaskById(task.id)!.reviewComments!.split("Check 3 covered")[1]!.includes(`- \`${SQL}\``));
+});
+
+test("tests after the cycle: a check held only by a blocker about them passes on the first check", async (t) => {
+  const { verify, prompts } = await setupAfterCycle(t, [
+    verifyFail([{ kind: "tests_not_run", test: SQL, summary: "not run" }], { tests: left(SQL) }),
+  ]);
+  await verify();
+  assert.equal(prompts().length, 1);
+});
+
+test("tests after the cycle: without the section nothing changes, whatever the verifier claims", async (t) => {
+  const { prompts, held, task } = await setupAfterCycle(t, [verifyPass({ tests: left(SQL) }), verifyPass({ tests: { ...TESTS_OK, not_run: [SQL] } })], 0, "");
+  await held();
+  await held();
+  for (const prompt of prompts()) assert.ok(!prompt.includes("TESTS AFTER THE CYCLE") && !prompt.includes("deferred"));
+  assert.ok(!findTaskById(task.id)!.reviewComments!.includes("### Tests after the cycle"));
+});
+
+test("tests after the cycle: the section counts as it was before the coder started, until the task is planned again", async (t) => {
+  const planPath = ".ai-factory/plans/after.md";
+  let planFile = "";
+  const extended = planWith(`${AFTER_RU}- Команда: \`npm test\`\n`).replace("- [ ]", "- [x]");
+  const env = await setupClosureTask(
+    t,
+    [
+      { type: "ok", text: "Implemented", onTurn: () => fs.writeFileSync(planFile, extended) },
+      verifyPass({ tests: { status: "passed", commands: [], not_run: [], deferred: [{ command: "npm test" }, { command: SQL }], reason: "all later" } }),
+      { type: "ok", text: "Reworked" },
+    ],
+    0,
+  );
+  const { task, projectRoot, prompts } = env;
+  planFile = path.join(projectRoot, planPath);
+  fs.mkdirSync(path.dirname(planFile), { recursive: true });
+  fs.writeFileSync(planFile, planWith(AFTER_RU));
+  const known = () => testsAfterCycle(task.id).map(({ command }) => command);
+
+  updateTaskStatus(task.id, "implementing", { planPath, plan: planWith("") });
+  await runImplementer(task.id, projectRoot);
+  assert.ok(findTaskById(task.id)!.plan!.includes("`npm test`"), "the coder did change the plan");
+  assert.deepEqual(known(), [SQL], "read from the plan file before the coder ran");
+
+  updateTaskStatus(task.id, "verify", {});
+  await assert.rejects(() => runVerifier(task.id, projectRoot), StageManualBlockError);
+  assert.ok(!prompts()[1]!.includes('{"command":"npm test"}'));
+
+  // Pause and retry, a return to plan_ready after a failed start, review, done and a rework keep the copy.
+  for (const status of ["blocked_external", "plan_ready", "review", "done"] as const) updateTaskStatus(task.id, status, {});
+  updateTaskStatus(task.id, "implementing", { reworkRequested: true });
+  await runImplementer(task.id, projectRoot);
+  assert.deepEqual(known(), [SQL]);
+
+  updateTaskStatus(task.id, "planning", {});
+  assert.deepEqual(known(), []);
 });
 
 // ---------------------------------------------------------------------------

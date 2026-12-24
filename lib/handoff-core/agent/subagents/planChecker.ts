@@ -20,7 +20,7 @@ export function hasChecklistItems(text: string): boolean {
 const TASKS_SECTION_RE =
   /^#{1,6}\s+(?:Tasks|Task List|Implementation Tasks|Задачи|План выполнения)\s*$/i;
 const NON_TASK_SECTION_RE =
-  /^#{1,6}\s+(?:Settings|Original Request|Roadmap Linkage|Research Context|Requirements Reconciliation|Commit Plan|Настройки|План коммитов)\s*$/i;
+  /^#{1,6}\s+(?:Settings|Original Request|Roadmap Linkage|Research Context|Requirements Reconciliation|Commit Plan|Настройки|План коммитов|(?:Tests after the cycle|Тесты после цикла)\s*:?\s*#*)\s*$/i;
 
 function computeConvertibleLineIndexes(text: string): Set<number> {
   const lines = text.split("\n");

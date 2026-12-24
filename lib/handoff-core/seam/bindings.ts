@@ -3,6 +3,7 @@ import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { bindDb } from "../shared/db.js";
 import { logger } from "../shared/logger.js";
 import type * as schema from "../shared/schema.js";
+import { ensureTestsAfterCycleTable } from "./tests-after-cycle.js";
 import { ensureVerifyClosureTable } from "./verify-closure.js";
 
 const dbLog = logger("db");
@@ -227,6 +228,7 @@ export function initHandoffCoreDb(
 
   const db = bindDb(sqlite);
   ensureVerifyClosureTable(sqlite);
+  ensureTestsAfterCycleTable(sqlite);
   _sqlite = sqlite;
 
   const userVersion = (sqlite.pragma("user_version", { simple: true }) as number) ?? 0;
