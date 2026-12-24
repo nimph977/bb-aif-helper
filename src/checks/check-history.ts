@@ -2,6 +2,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { checkCommandGates } from './check-actions.ts';
 import { parseReplyGate } from './gate.ts';
 import type { GateResult, Snapshot } from '../model.ts';
+import { withoutStartNotice } from '../../lib/handoff-core/seam/start-notice.ts';
 import { isCaseInsensitivePathHint, normalizeWorkspaceDir } from '../workspace/workspace-path.ts';
 
 export type ChatCheck = { seq: number; at: string; target: string; result: GateResult; inputFingerprint?: string; observedAt?: string };
@@ -34,7 +35,7 @@ export function scopeRowsToActiveCheckout(
   activeRoot?: string,
   options?: { caseInsensitive?: boolean; initialRoot?: string },
 ): HistoryRow[] {
-  const sorted = [...rows].sort((a, b) => a.seq - b.seq);
+  const sorted = withoutStartNotice(rows).sort((a, b) => a.seq - b.seq);
   const rawBoundaries: Array<{ index: number; rawPath: string }> = [];
   for (let i = 0; i < sorted.length; i++) {
     const rawDir = extractRawEnvSwitchPath(sorted[i]!);
@@ -385,7 +386,7 @@ export function resolveObservedReplyGateCheck(
   const paths = plans.map(plan => plan.path);
   if (paths.length === 0) return null;
 
-  const sortedAll = [...rows].sort((a, b) => a.seq - b.seq);
+  const sortedAll = withoutStartNotice(rows).sort((a, b) => a.seq - b.seq);
   const hasEnvSwitchBoundary = sortedAll.some(row => extractRawEnvSwitchPath(row) !== null);
   const scopedRows = scopeRowsToLatestActiveSegment(sortedAll, options?.activeRoot, {
     caseInsensitive: options?.caseInsensitive,

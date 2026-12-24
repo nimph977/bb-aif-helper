@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { createFakePluginHost, makePluginAgentConfigurationContext, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import { createFakePluginHost, makeMessageDispatchHookContext, makePluginAgentConfigurationContext, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin, { resolveThreadEnvironmentId } from '../src/server.ts';
 import { hasActiveHandoffRunOnCheckout, readTaskRevision, recordHandoffThreadLink } from '../src/handoff/handoff-server-bridge.ts';
 import { readDelegation, writeDelegation } from '../src/handoff/delegation.ts';
@@ -13,6 +13,7 @@ import { DEFAULT_AIF_PROJECT_CONFIG } from '../src/project/aif-config.ts';
 import { cleanRpcObject } from '../src/model.ts';
 import { threadRuntime } from './fixtures.ts';
 import { findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
+import { START_NOTICE } from '../lib/handoff-core/seam/start-notice.ts';
 import type { TaskStatus } from '../lib/handoff-core/shared/types.ts';
 import { executeSubagentQuery } from '../lib/handoff-core/agent/subagentQuery.ts';
 import { getBbRuntimeAdapterDeps } from '../lib/handoff-core/seam/runtime-bootstrap.ts';
@@ -6187,6 +6188,31 @@ test('parseHandoffStartThreads: one thread ID per line, one wrong line allows no
   }
   assert.equal(parseHandoffStartThreads(Array(100).fill('thr_a1').join('\n')).error, null);
   assert.match(parseHandoffStartThreads(Array(101).fill('thr_a1').join('\n')).error ?? '', /больше 100/);
+});
+
+test('Start notice: the plugin refuses its own note once the turn it was meant for is over', async () => {
+  const ws = await createTempWorkspace();
+  const h = await createSettingsHarness({ root: ws.root });
+  try {
+    const hook = h.harness.inspection.registrations.hooks['message.dispatch']!;
+    const context = (attempt: 'join-turn' | 'start-turn', text: string, visibility?: 'agent-only') => ({
+      ...makeMessageDispatchHookContext({
+        thread: { id: h.threadId, projectId: h.projectId, providerId: 'codex' },
+        project: { id: h.projectId, name: 'Test Project' },
+        environment: { id: h.environmentId, hostId: h.hostId, path: ws.root },
+        input: { blocks: [{ type: 'text', text, mentions: [], ...(visibility ? { visibility } : {}) }] },
+      }),
+      attempt,
+    });
+    const action = async (...args: Parameters<typeof context>) => ((await hook(context(...args) as never)) as { action?: string } | undefined)?.action;
+    assert.equal(await action('start-turn', START_NOTICE, 'agent-only'), 'reject');
+    assert.notEqual(await action('join-turn', START_NOTICE, 'agent-only'), 'reject');
+    assert.notEqual(await action('start-turn', START_NOTICE), 'reject', 'the same words typed by a person');
+    assert.notEqual(await action('start-turn', 'Build auth'), 'reject');
+  } finally {
+    await h.cleanup();
+    await ws.cleanup();
+  }
 });
 
 test('handoffStartThreads: a listed thread starts the cycle and drives it by RPC, others do not', async () => {

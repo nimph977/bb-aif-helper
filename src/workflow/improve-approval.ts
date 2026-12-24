@@ -1,4 +1,5 @@
 import type { HistoryRow } from '../checks/check-history.ts';
+import { withoutStartNotice } from '../../lib/handoff-core/seam/start-notice.ts';
 import type { Snapshot } from '../model.ts';
 import { asksToApplyPlanChanges } from '../chat/confirmation.ts';
 
@@ -27,7 +28,7 @@ export function improveArguments(input: string) {
 export const IMPROVE_APPROVAL = 'apply-improvements';
 export function pendingImproveProposal(rows: HistoryRow[], output: string | null, target: Snapshot['target']) {
   if (!target || target.kind === 'basic' || target.kind === 'fix' || !output || !asksToApplyPlanChanges(output)) return null;
-  const ordered = [...rows].sort((a, b) => b.seq - a.seq);
+  const ordered = withoutStartNotice(rows).sort((a, b) => b.seq - a.seq);
   const latest = ordered.find(row => row.type === 'client/turn/requested' || row.type === 'item/completed'
     && row.data.item.type === 'agentMessage' && !row.data.item.parentToolCallId
     && row.data.item.text.replace(/::aif-chat\{[^\n]*\}/g, '').trim());

@@ -66,6 +66,9 @@ import {
 import { getDb, unbindDb } from "../lib/handoff-core/shared/db.ts";
 import { tasks } from "../lib/handoff-core/shared/schema.ts";
 import { resolveSkillFile } from "../src/project/reader.ts";
+import { pendingConfirmation } from "../src/chat/confirmation.ts";
+import { readChatChecks, resolveObservedReplyGateCheck, type HistoryRow } from "../src/checks/check-history.ts";
+import { START_NOTICE } from "../lib/handoff-core/seam/start-notice.ts";
 import { skillNotFoundError, withSkillNotFoundReason } from "../lib/handoff-core/seam/skill-not-found.ts";
 import { StageManualBlockError } from "../lib/handoff-core/agent/stageErrorHandler.ts";
 
@@ -7185,20 +7188,33 @@ test("pollOnce does not deadlock when AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED 
 const CHIEF = "thr_chief";
 const chiefText = (text: string, from = CHIEF) => `[bb message from thread:${from}]\n\n${text}`;
 
-function setupStartBridge(t: test.TestContext, allowed?: readonly string[]) {
-  const { sqlite, tmpRoot } = setupTestEnv(t);
+function setupStartBridge(
+  t: test.TestContext,
+  allowed?: readonly string[],
+  live: { providerId?: string; send?: NonNullable<ThreadBridgeSdk["threads"]["send"]>; deleteQueued?: NonNullable<ThreadBridgeSdk["threads"]["queuedMessages"]["delete"]> } = {},
+) {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
   const events = new Map<string, ThreadEventRow[]>();
-  const bridge = createHandoffThreadBridge({
+  const state: { status: "active" | "idle" } = { status: live.providerId ? "active" : "idle" };
+  // Like the server: one mutation of a checkout at a time.
+  let lock: Promise<unknown> = Promise.resolve();
+  const newBridge = () => createHandoffThreadBridge({
     sqlite,
+    serializeCheckoutMutation: (_hostId, _rootPath, fn) => {
+      const run = lock.then(fn, fn);
+      lock = run.catch(() => {});
+      return run;
+    },
     ...(allowed ? { mayStartHandoff: (id: string) => allowed.includes(id) } : {}),
     sdk: {
       threads: {
         get: async ({ threadId }) =>
-          makeThreadResponse({ id: threadId, projectId: "bb_proj_1", environmentId: "env_1", status: "idle" }),
+          makeThreadResponse({ id: threadId, projectId: "bb_proj_1", environmentId: "env_1", status: state.status, ...(live.providerId ? { providerId: live.providerId } : {}) }),
         list: async () => [],
         stop: async () => stopOk(),
+        ...(live.send ? { send: live.send } : {}),
         events: { list: async (args) => queryMockEvents(events.get(args.threadId) ?? [], args) },
-        queuedMessages: { list: async () => [] },
+        queuedMessages: { list: async () => [], ...(live.deleteQueued ? { delete: live.deleteQueued } : {}) },
       },
       environments: {
         get: async () =>
@@ -7206,10 +7222,11 @@ function setupStartBridge(t: test.TestContext, allowed?: readonly string[]) {
       },
     },
   });
+  const bridge = newBridge();
   const arm = (threadId: string, explore = false) =>
     bridge.enable({ threadId, projectId: "bb_proj_1", environmentId: "env_1", hostId: "host_1", rootPath: tmpRoot, explore });
   const push = (threadId: string, ...rows: ThreadEventRow[]) => events.set(threadId, [...(events.get(threadId) ?? []), ...rows]);
-  return { sqlite, tmpRoot, bridge, arm, push };
+  return { sqlite, tmpRoot, capturedLogs, state, newBridge, bridge, arm, push };
 }
 
 test("Start by thread: only a plain message from an allowed thread or a human starts an armed cycle", async (t) => {
@@ -7334,6 +7351,168 @@ test("Start by thread: a retry of the starting message continues its interview",
   const row = sqlite.prepare("SELECT grilling_request_id AS req, grilling_turn_ids_json AS turns FROM aifh_thread_bridge_state WHERE parent_thread_id = ?").get(id) as { req: string; turns: string };
   assert.equal(row.req, "req_retry");
   assert.deepEqual(JSON.parse(row.turns), ["turn_1", "turn_2"]);
+});
+
+type SentNotice = Parameters<NonNullable<ThreadBridgeSdk["threads"]["send"]>>[0];
+
+function startedTurn(threadId: string, seq: number, requestId: string, turnId: string, target: "new-turn" | "steer" = "new-turn"): ThreadEventRow[] {
+  const req = evRequested(threadId, seq, { requestId, initiator: "agent", senderThreadId: CHIEF, text: chiefText("Build auth") }) as Extract<ThreadEventRow, { type: "client/turn/requested" }>;
+  return [
+    { ...req, data: { ...req.data, target: target === "steer" ? { kind: "steer", expectedTurnId: turnId } : { kind: "new-turn" } } } as ThreadEventRow,
+    evTurnStarted(threadId, seq + 1, turnId),
+    evAccepted(threadId, seq + 2, requestId, turnId),
+  ];
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+test("Start notice: the starting turn of an allowed thread gets one hidden message, and never a second one", async (t) => {
+  const sent: SentNotice[] = [];
+  const env = setupStartBridge(t, [CHIEF], { providerId: "claude-code", send: async (args) => (sent.push(args), { delivery: "sent" }) as never });
+  const id = "thr_notice";
+  await env.arm(id);
+  env.push(id, ...startedTurn(id, 1, "req_1", "turn_1"));
+  const view = await env.bridge.ensureIntake(id);
+  assert.ok(view.taskId);
+  await settle();
+  assert.deepEqual(sent, [{
+    threadId: id,
+    mode: "steer-if-supported",
+    input: [{ type: "text", text: START_NOTICE, mentions: [], visibility: "agent-only" }],
+  }]);
+
+  // Polling, a reloaded plugin and a retry of the starting request find the task and stay silent.
+  await env.bridge.ensureIntake(id);
+  await env.newBridge().ensureIntake(id);
+  env.push(id,
+    evRequested(id, 4, { requestId: "req_2", retryOfRequestId: "req_1", initiator: "system", senderThreadId: null, text: chiefText("Build auth") }),
+    evAccepted(id, 5, "req_2", "turn_2"));
+  assert.equal((await env.newBridge().ensureIntake(id)).taskId, view.taskId);
+  await settle();
+  assert.equal(sent.length, 1);
+});
+
+test("Start notice: parallel passes over one message create one task and send one note", async (t) => {
+  let sends = 0;
+  const env = setupStartBridge(t, [CHIEF], { providerId: "claude-code", send: async () => (sends++, { delivery: "sent" }) as never });
+  fs.mkdirSync(path.join(env.tmpRoot, ".ai-factory", "plans"), { recursive: true });
+  fs.writeFileSync(path.join(env.tmpRoot, ".ai-factory", "plans", "auth.md"), "# Auth\n\n- [ ] Task 1: login\n", "utf8");
+  for (const [index, text] of ["Build auth", "/aif-implement .ai-factory/plans/auth.md"].entries()) {
+    const id = `thr_parallel_${index}`;
+    sends = 0;
+    await env.arm(id);
+    const [req, ...rest] = startedTurn(id, 1, "req_1", "turn_1") as [Extract<ThreadEventRow, { type: "client/turn/requested" }>, ...ThreadEventRow[]];
+    env.push(id, { ...req, data: { ...req.data, input: [{ type: "text", text: chiefText(text), mentions: [] }] } }, ...rest);
+    const views = await Promise.all([1, 2, 3, 4].map(() => env.bridge.ensureIntake(id)));
+    await settle();
+    assert.equal(new Set(views.map((view) => view.taskId)).size, 1);
+    assert.equal(sends, 1, text);
+  }
+});
+
+test("Start notice: a cycle stopped before the note leaves it unsent", async (t) => {
+  let sends = 0;
+  const env = setupStartBridge(t, [CHIEF], { providerId: "claude-code", send: async () => (sends++, { delivery: "sent" }) as never });
+  const id = "thr_stopped";
+  await env.arm(id);
+  env.push(id, ...startedTurn(id, 1, "req_1", "turn_1"));
+  await env.bridge.ensureIntake(id);
+  env.sqlite.prepare("UPDATE aifh_thread_bridge_state SET stop_requested = 1 WHERE parent_thread_id = ?").run(id);
+  await settle();
+  assert.equal(sends, 0);
+  assert.ok(env.capturedLogs.some((entry) => entry.line.includes("the cycle was stopped")));
+});
+
+test("Start notice: the note neither answers the agent's question nor takes a check away from its plan", () => {
+  const req = (seq: number, text: string, hidden = false) =>
+    ({ type: "client/turn/requested", seq, createdAt: 1, data: { input: [{ type: "text", text, mentions: [], ...(hidden ? { visibility: "agent-only" } : {}) }] } }) as unknown as HistoryRow;
+  const msg = (seq: number, text: string) =>
+    ({ type: "item/completed", seq, createdAt: 1, data: { item: { type: "agentMessage", text } } }) as unknown as HistoryRow;
+  const asked = [req(1, "Build auth"), msg(2, "Подтверждаете план и запуск?")];
+  assert.equal(pendingConfirmation([...asked, req(3, START_NOTICE, true)]), true);
+  assert.equal(pendingConfirmation([...asked, req(3, "Да")]), false);
+
+  const gate = { schema_version: 1, gate: "verify", status: "fail", blocking: true, blockers: [{ id: "x", severity: "error", summary: "s", file: null }], affected_files: [], suggested_next: { command: "/aif-fix", reason: "r" } };
+  const plans = ["a", "b"].map((name) => ({ path: `.ai-factory/plans/${name}.md`, kind: "full" as const }));
+  const rows = [req(1, "/aif-verify .ai-factory/plans/a.md"), req(2, START_NOTICE, true), msg(3, "```aif-gate-result\n" + JSON.stringify(gate) + "\n```")];
+  assert.deepEqual(readChatChecks(rows, plans).map((check) => check.target), [".ai-factory/plans/a.md"]);
+  assert.equal(resolveObservedReplyGateCheck(rows, plans, gate as never, 0)?.target, ".ai-factory/plans/a.md");
+});
+
+test("Start notice: nothing is sent outside a fresh starting turn, and a failure never breaks the start", async (t) => {
+  const human = (id: string): ThreadEventRow[] => {
+    const [req, ...rest] = startedTurn(id, 1, "req_1", "turn_1") as [Extract<ThreadEventRow, { type: "client/turn/requested" }>, ...ThreadEventRow[]];
+    return [{ ...req, data: { ...req.data, initiator: "user", senderThreadId: null, input: [{ type: "text", text: "Build auth", mentions: [] }] } }, ...rest];
+  };
+  const agent = (id: string) => startedTurn(id, 1, "req_1", "turn_1");
+  type Case = { rows?: (id: string) => ThreadEventRow[]; providerId?: string; idle?: boolean; send?: () => Promise<unknown>; sends: number; log?: RegExp; deleted?: number };
+  const cases: Record<string, Case> = {
+    "human start": { rows: human, sends: 0 },
+    "message that joined a running turn": { rows: (id) => startedTurn(id, 1, "req_1", "turn_1", "steer"), sends: 0 },
+    "ACP agent": { providerId: "acp-kimi", sends: 0, log: /may not accept a message inside a turn/ },
+    "turn already completed": { rows: (id) => [...agent(id), evTurnCompleted(id, 4, "turn_1", "completed")], sends: 0, log: /starting turn is over/ },
+    "thread already idle": { idle: true, sends: 0, log: /starting turn is over/ },
+    "BB refuses": { send: async () => { throw new Error("turn is not steerable"); }, sends: 1, log: /BB refused it.*not steerable/s },
+    "BB queues it": { send: async () => ({ delivery: "queued", queuedMessage: { id: "qm_1" } }), sends: 1, log: /queued it instead/, deleted: 1 },
+    "BB never answers": { send: () => new Promise(() => {}), sends: 1 },
+  };
+  for (const [index, [name, c]] of Object.entries(cases).entries()) {
+    await t.test(name, async (st) => {
+      let sends = 0;
+      const deleted: unknown[] = [];
+      const env = setupStartBridge(st, [CHIEF], {
+        providerId: c.providerId ?? "claude-code",
+        send: (async () => { sends++; return c.send ? c.send() : { delivery: "sent" }; }) as never,
+        deleteQueued: (async (args: unknown) => { deleted.push(args); }) as never,
+      });
+      if (c.idle) env.state.status = "idle";
+      const id = `thr_notice_${index}`;
+      await env.arm(id);
+      env.push(id, ...(c.rows ?? agent)(id));
+      const view = await env.bridge.ensureIntake(id);
+      assert.equal(view.mode, "active");
+      assert.equal(findTaskById(view.taskId!)?.title, "Build auth");
+      await settle();
+      assert.equal(sends, c.sends);
+      assert.deepEqual(deleted, c.deleted ? [{ threadId: id, queuedMessageId: "qm_1" }] : []);
+      const logs = env.capturedLogs.filter((entry) => entry.level === "warn" && entry.line.includes("Start notice not delivered"));
+      assert.equal(logs.length, c.log ? 1 : 0);
+      if (c.log) assert.match(logs[0]!.line, c.log);
+    });
+  }
+});
+
+test("Start notice: the plugin never takes its own note for a request or for an answer in the interview", async (t) => {
+  const { bridge, arm, push } = setupStartBridge(t, [CHIEF]);
+  // As if BB had recorded it on behalf of the owner.
+  const note = (id: string, seq: number, requestId: string): ThreadEventRow => {
+    const req = evRequested(id, seq, { requestId, initiator: "user", senderThreadId: null, source: "tell" }) as Extract<ThreadEventRow, { type: "client/turn/requested" }>;
+    return { ...req, data: { ...req.data, input: [{ type: "text", text: START_NOTICE, mentions: [], visibility: "agent-only" }] } };
+  };
+  await arm("thr_note");
+  push("thr_note", note("thr_note", 1, "req_1"), evAccepted("thr_note", 2, "req_1", "turn_1"));
+  const armed = await bridge.ensureIntake("thr_note");
+  assert.equal(armed.mode, "armed");
+  assert.equal(armed.taskId, null);
+
+  await arm("thr_note_grill", true);
+  push("thr_note_grill",
+    evRequested("thr_note_grill", 1, { requestId: "req_1", initiator: "user", senderThreadId: null, text: "Build auth" }),
+    evAccepted("thr_note_grill", 2, "req_1", "turn_1"),
+    evAgentMessage("thr_note_grill", 3, "turn_1", "Какой провайдер входа использовать?"),
+    evTurnCompleted("thr_note_grill", 4, "turn_1", "completed"));
+  const before = await bridge.ensureIntake("thr_note_grill");
+  assert.equal(before.mode, "grilling");
+  push("thr_note_grill",
+    note("thr_note_grill", 5, "req_note"),
+    evAccepted("thr_note_grill", 6, "req_note", "turn_2"),
+    evAgentMessage("thr_note_grill", 7, "turn_2", ["```handoff-brief", JSON.stringify({ slug: "auth", goal: "Build auth", constraints: [], outOfScope: [], criteria: ["works"], decisions: [], references: [],
+      facts: [], proposals: [], unknowns: [], research: null, reconciliation: false }), "```"].join("\n")),
+    evTurnCompleted("thr_note_grill", 8, "turn_2", "completed"));
+  const after = await bridge.ensureIntake("thr_note_grill");
+  assert.equal(after.mode, "grilling");
+  assert.equal(after.taskId, null);
+  assert.equal(after.rootRequestId, "req_1");
 });
 
 test("Skill not found: only this failure of this task gets its own reason, once", () => {

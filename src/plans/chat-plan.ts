@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { HistoryRow } from '../checks/check-history.ts';
+import { withoutStartNotice } from '../../lib/handoff-core/seam/start-notice.ts';
 
 /** A complete proposal from the root assistant after BB's builtin Plan action. */
 export function readChatPlan(rows: HistoryRow[]) {
   const withoutCard = (text: string) => text.trim().replace(/(?:^|\r?\n)::aif-chat\{[^\r\n]*\}$/, '').trim();
-  const ordered = [...rows].sort((a, b) => b.seq - a.seq);
+  const ordered = withoutStartNotice(rows).sort((a, b) => b.seq - a.seq);
   const latest = ordered.find(row => row.type === 'client/turn/requested' || row.type === 'item/completed'
     && row.data.item.type === 'agentMessage' && !row.data.item.parentToolCallId
     && withoutCard(row.data.item.text));

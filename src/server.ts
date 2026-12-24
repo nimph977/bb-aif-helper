@@ -17,6 +17,7 @@ import { attachChatChecks, hasBlockingGateForTarget, readChatChecks, resolveObse
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './checks/check-actions.ts';
 import { SnapshotCache } from './project/snapshot-cache.ts';
 import { parseTrustedAifDirs, withTrustedAifDirs } from './project/trusted-aif-setting.ts';
+import { isStartNotice, withoutStartNotice } from '../lib/handoff-core/seam/start-notice.ts';
 import { parseHandoffStartThreads } from './handoff/handoff-start-threads.ts';
 import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, folderScopeKey, normalizeScopePath, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './workflow/aif-mode.ts';
 import { versionSampleFresh } from './project/versions.ts';
@@ -180,7 +181,7 @@ function isObservedGateAlreadyCaptured(
   const gate = attributed.result.gate;
   const serialized = JSON.stringify(attributed.result);
   let latestRequestSeq = 0;
-  for (const ev of eventsBatch) {
+  for (const ev of withoutStartNotice(eventsBatch)) {
     if (ev.type === 'client/turn/requested' && ev.seq > latestRequestSeq) {
       latestRequestSeq = ev.seq;
     }
@@ -1274,6 +1275,10 @@ export default async function plugin(bb: BbPluginApi) {
   });
   const AIF_SYSTEM_INSTRUCTIONS = 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.';
   bb.experimental_hooks.on('message.dispatch', async ctx => {
+    // BB re-runs this hook when the thread changes state, so the notice cannot open a new turn on its own.
+    if (ctx.attempt === 'start-turn' && isStartNotice(ctx.input.blocks)) {
+      return { action: 'reject', message: 'Ход, для которого было это сообщение Handoff, уже закончился.' };
+    }
     setBounded(threadSectionIds, ctx.thread.id, ctx.thread.sectionId ?? null);
     rememberWorktreeFromThread(ctx.thread);
     if (ctx.environment) {

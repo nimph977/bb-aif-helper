@@ -1,5 +1,6 @@
 import type { Snapshot } from '../model.ts';
 import type { HistoryRow } from '../checks/check-history.ts';
+import { withoutStartNotice } from '../../lib/handoff-core/seam/start-notice.ts';
 import { confirmationProse } from '../chat/confirmation.ts';
 
 export const SESSION_BRIEF_COMMAND = 'aif-session-brief';
@@ -27,7 +28,7 @@ export function readSessionBrief(rows: HistoryRow[], target: Snapshot['target'],
     const argument = (launch?.[1] ?? '').trim().replace(/^"([^"]*)"$/, '$1').replace(/^@/, '');
     return !!launch && [target.id, target.path].includes(argument);
   };
-  for (const row of [...rows].sort((a, b) => a.seq - b.seq)) {
+  for (const row of withoutStartNotice(rows).sort((a, b) => a.seq - b.seq)) {
     if (row.type === 'client/turn/requested') {
       const input = row.data.input.filter(p => p.type === 'text' && p.visibility !== 'agent-only').map(p => p.type === 'text' ? p.text : '').join('\n');
       requested = scoped(input);

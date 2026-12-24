@@ -47,6 +47,7 @@ import {
   resolve as hostResolve,
 } from "./host-path.js";
 import { writeHandoffLog } from "./log-sink.js";
+import { isHiddenInput, sendStartNotice } from "./start-notice.js";
 
 const LOG_PREFIX = "[handoff:intake]";
 
@@ -71,7 +72,7 @@ type ThreadQueuedMessage = Awaited<
 >[number];
 
 export interface ThreadBridgeSdk {
-  threads: Pick<PluginBbSdk["threads"], "get" | "list" | "stop"> & {
+  threads: Pick<PluginBbSdk["threads"], "get" | "list" | "stop"> & Partial<Pick<PluginBbSdk["threads"], "send">> & {
     events: Pick<PluginBbSdk["threads"]["events"], "list">;
     queuedMessages: Pick<PluginBbSdk["threads"]["queuedMessages"], "list"> &
       Partial<Pick<PluginBbSdk["threads"]["queuedMessages"], "delete">>;
@@ -2863,6 +2864,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         if (!req) return null;
         if (!req.data.retryOfRequestId) {
           const isPlainMessage =
+            !isHiddenInput(req.data.input) &&
             (!req.data.systemMessageKind || req.data.systemMessageKind === "unlabeled") &&
             req.seq > row!.activation_since_seq;
           const isHumanRoot = req.data.initiator === "user" && !req.data.senderThreadId;
@@ -2903,6 +2905,23 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         currentId = req.data.retryOfRequestId;
       }
       return null;
+    };
+
+    /** After a thread's message has created a task: at most once, only the pass whose own intake became the task sends it. */
+    const noticeStartingThread = (
+      intakeId: string,
+      rootReq: Extract<ThreadEventRow, { type: "client/turn/requested" }>,
+      accepted: Extract<ThreadEventRow, { type: "turn/input/accepted" }>,
+    ): void => {
+      if (rootReq.data.initiator !== "agent" || accepted.scope.kind !== "turn") return;
+      const target = requestsById.get(accepted.data.clientRequestId)?.data.target?.kind;
+      if (target !== "new-turn" && target !== "thread-start") return;
+      const intake = getActiveIntake(row!);
+      if (!intake?.taskId || intake.id !== intakeId) return;
+      void sendStartNotice(sdk, { threadId, turnId: accepted.scope.turnId, taskId: intake.taskId }, () => {
+        const latest = getBridgeStateRow(sqlite, threadId);
+        return latest?.state === "active" && latest.stop_requested !== 1 && latest.active_intake_id === intakeId;
+      });
     };
 
     const grillingTurns = new Set<string>(parseTurnIdList(row.grilling_turn_ids_json));
@@ -3116,6 +3135,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
               seq: ev.seq,
             });
             row = getBridgeStateRow(sqlite, threadId)!;
+            noticeStartingThread(intakeId, rootReq, ev);
             break;
           } catch (adoptErr) {
             recordIntakeError({
@@ -3149,6 +3169,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
             seq: ev.seq,
           });
           row = getBridgeStateRow(sqlite, threadId)!;
+          noticeStartingThread(intakeId, rootReq, ev);
           break;
         }
 

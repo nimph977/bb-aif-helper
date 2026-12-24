@@ -1,4 +1,5 @@
 import type { HistoryRow } from '../checks/check-history.ts';
+import { withoutStartNotice } from '../../lib/handoff-core/seam/start-notice.ts';
 
 // This is a navigation hint, never evidence that the user granted permission.
 // Ignore examples, quoted instructions and machine-readable blocks.
@@ -57,7 +58,7 @@ export function asksForConfirmation(text: string): boolean {
 export function pendingConfirmation(rows: HistoryRow[]): boolean {
   // A newer user turn clears an old question immediately, including a refusal
   // or a clarification. Interpreting that answer remains the agent's job.
-  for (const row of [...rows].sort((a, b) => b.seq - a.seq)) {
+  for (const row of withoutStartNotice(rows).sort((a, b) => b.seq - a.seq)) {
     if (row.type === 'client/turn/requested') return false;
     if (row.type !== 'item/completed' || row.data.item.type !== 'agentMessage' || row.data.item.parentToolCallId) continue;
     const text = row.data.item.text;
