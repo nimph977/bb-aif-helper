@@ -68,7 +68,7 @@ type ProviderInfo = Awaited<ReturnType<PluginBbSdk["providers"]["list"]>>[number
 type ProviderModelsResponse = Awaited<ReturnType<PluginBbSdk["providers"]["models"]>>;
 
 type MockReply =
-  | { type: "ok"; text: string; onTurn?: (ctx: { kind: "spawn" | "send"; promptText: string }) => void }
+  | { type: "ok"; text: string; offloadFirst?: string; onTurn?: (ctx: { kind: "spawn" | "send"; promptText: string }) => void }
   | { type: "error"; httpStatus?: number; code?: string; message: string };
 
 function makeProvider(id: string): ProviderInfo {
@@ -222,7 +222,7 @@ function setupStageEnv(
     kind: "spawn" | "send",
     inputBlocks: Array<{ type: string; text?: string; visibility?: string }>,
     requestId: string,
-  ) => {
+  ): { promptText: string; agentOnlyText: string } => {
     const promptText = extractVisibleText(inputBlocks);
     const agentOnlyText = extractAgentOnlyText(inputBlocks);
     const marker = extractMarker(inputBlocks);
@@ -235,6 +235,14 @@ function setupStageEnv(
       throw err;
     }
     reply.onTurn?.({ kind, promptText });
+
+    if (reply.offloadFirst !== undefined) {
+      const { offloadFirst, ...rest } = reply;
+      replies.unshift({ type: "ok", text: offloadFirst });
+      pushTurnEvents(threadId, kind, inputBlocks, `${requestId}_offload`);
+      replies.unshift(rest);
+      return pushTurnEvents(threadId, kind, inputBlocks, requestId);
+    }
 
     const existing = childEvents.get(threadId) ?? [];
     const baseSeq = existing.length;
@@ -2326,4 +2334,15 @@ test("coordinator rework_requested with auto-queue commit gate disabled keeps au
   const actions = computePermittedActionsForTask(current);
   assert.ok(actions.includes("approve_done"), `expected approve_done in ${actions.join(",")}`);
   assert.ok(actions.includes("request_changes"));
+});
+
+test("runVerifier reads the gate from the turn after an offload, not from the offload turn", async (t) => {
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    { type: "ok", text: PASSING_VERIFY, offloadFirst: `${BLOCKING_VERIFY}\n\nРАЗГРУЗКА: /home/user/state.md` },
+  ]);
+  const task = await createTask({ projectId: project.id, title: "Verify after offload", description: "D", useSubagents: false });
+  assert.ok(task);
+  await runVerifier(task.id, projectRoot);
+  assert.equal(spawnedCalls.length, 1, "no fix is started for the gate of the unfinished turn");
+  assert.equal(findTaskById(task.id)?.reviewComments, `## Verification\n\n${PASSING_VERIFY}`);
 });

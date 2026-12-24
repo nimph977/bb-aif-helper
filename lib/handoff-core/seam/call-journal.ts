@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { PluginBbSdk, PluginTurnFailedEvent } from "@get-bb/plugin-sdk";
 import type { RuntimeErrorCategory } from "../runtime/errors.js";
+import { endsWithOffload } from "./stage-hold.js";
 
 export type ProviderErrorInfo = NonNullable<PluginTurnFailedEvent["errorInfo"]>;
 export type ProviderRateLimitState = NonNullable<PluginTurnFailedEvent["rateLimits"]>;
@@ -930,6 +931,12 @@ export interface CallReducerState {
   pendingThreadScopeRequestId: string | null;
   finalResultTurnId: string | null;
   finalResultText: string | null;
+  /** When the turn that gave the result ended. */
+  finalResultAt: number | null;
+  /** The last owned turn ended but the agent said it goes on in the next one: no result yet. */
+  openTurn: { turnId: string; endedAt: number } | null;
+  /** Turns that began after an earlier turn of this call had ended, whoever caused them. */
+  followUpTurnIds: string[];
   competingCompletedTurnIds: string[];
   ambiguousRoot: boolean;
   cycleDetected: boolean;
@@ -994,6 +1001,9 @@ export function createInitialCallReducerState(
     pendingThreadScopeRequestId: null,
     finalResultTurnId: null,
     finalResultText: null,
+    finalResultAt: null,
+    openTurn: null,
+    followUpTurnIds: [],
     competingCompletedTurnIds: [],
     ambiguousRoot: false,
     cycleDetected: false,
@@ -1033,6 +1043,7 @@ function cloneReducerState(state: CallReducerState): CallReducerState {
     completedTurnIds: [...state.completedTurnIds],
     turnStatuses: { ...state.turnStatuses },
     agentMessagesByTurn,
+    followUpTurnIds: [...state.followUpTurnIds],
     competingCompletedTurnIds: [...state.competingCompletedTurnIds],
     failures: [...state.failures],
     modelFallbacks: [...state.modelFallbacks],
@@ -1134,6 +1145,24 @@ function isRequestInFamily(
     cursor = requestGraph[cursor];
   }
   return { inFamily: false, cycle: false };
+}
+
+/** One of our turns has ended and the call is still open, so the thread's next turn belongs to the same call. */
+function hasEndedTurn(state: CallReducerState): boolean {
+  return state.openTurn !== null || state.finalResultTurnId !== null;
+}
+
+/** The next turn goes on with the call, so the result will come from it and not from the turn that ended. */
+function adoptFollowUpTurn(state: CallReducerState, turnId: string): void {
+  addUnique(state.followUpTurnIds, turnId);
+  addUnique(state.acceptedTurnIds, turnId);
+  state.openTurn = null;
+  state.finalResultTurnId = null;
+  state.finalResultText = null;
+  state.finalResultAt = null;
+  state.foreignActivityDetected = false;
+  state.confirmedForeignActivity = false;
+  state.foreignTurnCompletedAfterLastOwned = false;
 }
 
 function addUnique(list: string[], value: string): void {
@@ -1264,6 +1293,15 @@ export function reduceCallEvents(
           break;
         }
 
+        // A cleared context starts over with the text of the first message, marker included.
+        if (
+          hasMarker &&
+          (state.openTurn || state.followUpTurnIds.length > 0) &&
+          !(requestId in state.requestGraph)
+        ) {
+          break;
+        }
+
         if (!state.rootRequestId && hasMarker) {
           state.rootRequestId = requestId;
           state.requestGraph[requestId] = null;
@@ -1319,6 +1357,15 @@ export function reduceCallEvents(
         if (providerThreadId) {
           state.providerThreadId = providerThreadId;
         }
+        if (state.rootRequestId && scope.kind === "turn" && !(clientRequestId in state.requestGraph)) {
+          if (hasEndedTurn(state) && !state.acceptedTurnIds.includes(scope.turnId)) {
+            adoptFollowUpTurn(state, scope.turnId);
+          }
+          if (state.followUpTurnIds.includes(scope.turnId)) {
+            // Known from here on, so that a retry of this request is recognised as ours.
+            state.requestGraph[clientRequestId] = Object.keys(state.requestGraph).pop() ?? state.rootRequestId;
+          }
+        }
         const check = isRequestInFamily(state.requestGraph, state.rootRequestId, clientRequestId);
         if (check.cycle) {
           state.cycleDetected = true;
@@ -1364,6 +1411,15 @@ export function reduceCallEvents(
         }
         if (event.scope.kind === "turn") {
           const turnId = event.scope.turnId;
+          // A finished background task starts a turn without any request. A turn of a subagent is not ours to read.
+          if (
+            state.rootRequestId &&
+            hasEndedTurn(state) &&
+            !event.data.parentToolCallId &&
+            !state.acceptedTurnIds.includes(turnId)
+          ) {
+            adoptFollowUpTurn(state, turnId);
+          }
           if (state.acceptedTurnIds.includes(turnId)) {
             state.turnId = turnId;
             state.activeTurnId = turnId;
@@ -1564,11 +1620,14 @@ export function reduceCallEvents(
               }
               const messages = state.agentMessagesByTurn[turnId] ?? [];
               const finalText = messages.length > 0 ? messages[messages.length - 1]! : null;
-              if (state.finalResultTurnId && state.finalResultTurnId !== turnId) {
+              if (endsWithOffload(finalText)) {
+                state.openTurn = { turnId, endedAt: event.createdAt };
+              } else if (state.finalResultTurnId && state.finalResultTurnId !== turnId) {
                 addUnique(state.competingCompletedTurnIds, turnId);
               } else {
                 state.finalResultTurnId = turnId;
                 state.finalResultText = finalText;
+                state.finalResultAt = event.createdAt;
               }
             }
           } else {

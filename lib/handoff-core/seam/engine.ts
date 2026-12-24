@@ -36,6 +36,7 @@ import {
 } from "./child-archiver.js";
 import { configureHandoffEnv } from "./env-source.js";
 import { setHandoffHostClient, type HandoffHostClient } from "./host-client.js";
+import { hasReadyQueue, STAGE_HOLD_CODE, STAGE_HOLD_LIMIT_MS, stageHoldExpiredReason } from "./stage-hold.js";
 import { setHandoffLogSink, writeHandoffLog, type HandoffLogSink } from "./log-sink.js";
 import { setBbRuntimeAdapterDeps } from "./runtime-bootstrap.js";
 import {
@@ -89,6 +90,7 @@ export interface HandoffCoreDeps {
   retryDecisionWaitMs?: number;
   retryDecisionGraceMs?: number;
   envSwitchContinuationWaitMs?: number;
+  stageHoldLimitMs?: number;
   autoStart?: boolean;
   now?: () => number;
 }
@@ -278,6 +280,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     retryDecisionWaitMs: deps.retryDecisionWaitMs,
     retryDecisionGraceMs: deps.retryDecisionGraceMs,
     envSwitchContinuationWaitMs: deps.envSwitchContinuationWaitMs,
+    stageHoldLimitMs: deps.stageHoldLimitMs,
     subscribeThreadSettled,
     engineShutdownSignal: engineShutdownController.signal,
     now: nowFn,
@@ -380,6 +383,35 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
       }
     }
     return freshCall;
+  };
+
+  // Unfinished calls whose thread is quiet, and tasks unlocked so that the coordinator runs the stage again and
+  // the adapter reattaches. Once per wait: a second unlock could hit the coordinator that has just claimed the task.
+  const quietCalls = new Set<string>();
+  const releasedForPickup = new Set<string>();
+  const releaseLockForPickup = (call: { callId: string; taskId: string; stageAttemptId: string }): void => {
+    quietCalls.add(call.callId);
+    if (releasedForPickup.has(call.taskId)) return;
+    if (!listActiveCallsForTask(sqlite, call.taskId).every((active) => quietCalls.has(active.callId))) {
+      // A parallel call of the same stage still works and keeps the lock.
+      holdTaskBarrier(call.taskId, call.stageAttemptId);
+      return;
+    }
+    releasedForPickup.add(call.taskId);
+    getDb()
+      .update(tasks)
+      .set({ lockedBy: null, lockedUntil: null })
+      .where(
+        and(
+          eq(tasks.id, call.taskId),
+          or(isNull(tasks.stageAttemptId), eq(tasks.stageAttemptId, call.stageAttemptId)),
+        ),
+      )
+      .run();
+    writeHandoffLog("info", LOG_PREFIX, "Stage was not finished before the restart; waiting for it again", {
+      callId: call.callId,
+      taskId: call.taskId,
+    });
   };
 
   const reconcileInFlightCalls = async (): Promise<ReconcileSummary> => {
@@ -546,7 +578,8 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             marker: call.marker,
             bbThreadId,
           });
-          for (let replayIdx = 0; replayIdx < 50; replayIdx += 1) {
+          // To the end: a cut-off history would look like a turn that never ended.
+          while (true) {
             const histPage = await sdk.threads.events.list({
               threadId: bbThreadId,
               afterSeq: String(rebuilt.cursorSeq),
@@ -650,6 +683,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         let threadError = false;
         let threadDeleted = false;
         let threadEnvironmentId: string | null = null;
+        let queueReady = false;
 
         try {
           const [thread, queuedRows] = await Promise.all([
@@ -657,6 +691,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             sdk.threads.queuedMessages.list({ threadId: bbThreadId }),
           ]);
           threadEnvironmentId = thread.environmentId ?? null;
+          queueReady = hasReadyQueue(queuedRows, nowFn());
           if (thread.deletedAt != null) {
             threadDeleted = true;
           } else if (
@@ -757,6 +792,10 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         }
 
         if (threadAlive || hasLocalLiveStage) {
+          if (!hasLocalLiveStage) {
+            quietCalls.delete(call.callId);
+            releasedForPickup.delete(call.taskId);
+          }
           if (holdTaskBarrier(call.taskId, call.stageAttemptId)) {
             summary.heldBarriers += 1;
           }
@@ -768,15 +807,47 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           call.confirmedEnvSwitchCount ?? 0,
           call.switchedEnvironmentId ? 1 : 0,
         );
-        if (
-          !hydratedFromZero &&
-          (call.pendingEnvSwitchTurnId != null ||
-            (threadEnvironmentId != null && threadEnvironmentId !== lastObservedEnvId))
-        ) {
+        if (!hydratedFromZero) {
+          // Whether the last turn left the stage open is known only from its events.
+          const beforeReplay = reducerState;
           try {
             await replayChildEventsFromZero();
           } catch {
             // Keep existing reducer state if replay fails
+          }
+          if (!reducerState.rootRequestId) reducerState = beforeReplay;
+        }
+
+        // The agent has not finished: the stage picks the call up again and waits for it, see `holdStage`.
+        const { openTurn } = reducerState;
+        const manuallyStopped = reducerState.lastInterruptedReason === "manual-stop";
+        if ((openTurn || (reducerState.finalResultTurnId && queueReady)) && !manuallyStopped && !threadDeleted) {
+          const observed = (settledListeners.get(bbThreadId)?.size ?? 0) > 0;
+          const canPickUp = call.taskId !== "standalone" && call.workflowKind !== "commit";
+          if (observed || canPickUp) {
+            if (!observed) releaseLockForPickup(call);
+            summary.heldBarriers += 1;
+            continue;
+          }
+          // Nobody reattaches to a commit, so its limit is kept here.
+          const waitedMs = openTurn ? nowFn() - openTurn.endedAt : 0;
+          if (openTurn && waitedMs >= (deps.stageHoldLimitMs ?? STAGE_HOLD_LIMIT_MS)) {
+            const message = stageHoldExpiredReason("offload", waitedMs);
+            updateRuntimeCall(sqlite, call.callId, {
+              state: "failed",
+              blockInfoJson: JSON.stringify({
+                category: "unknown",
+                adapterCode: STAGE_HOLD_CODE,
+                manualHold: true,
+                message,
+                updatedAt: nowIso,
+              }),
+              now: nowIso,
+            });
+            releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId);
+            if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
+            summary.settledOrphaned += 1;
+            continue;
           }
         }
 

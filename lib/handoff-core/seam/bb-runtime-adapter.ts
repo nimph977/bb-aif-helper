@@ -3,9 +3,20 @@ import type Database from "better-sqlite3";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { getActiveStageAbortController } from "../agent/stageAbort.js";
+import { pauseError } from "./pause-reason.js";
 import { skillNotFoundError } from "./skill-not-found.js";
+import {
+  endsWithOffload,
+  hasReadyQueue,
+  isThreadWorking,
+  STAGE_HOLD_CODE,
+  STAGE_HOLD_LIMIT_MS,
+  stageHoldExpiredReason,
+  type StageHoldReason,
+} from "./stage-hold.js";
 import { findTaskById } from "../data/index.js";
 import { getTaskAttempt } from "../data/taskAttempts.js";
+import { getEnv } from "../shared/env.js";
 import { normalizeBindingRootKey, type PathFlavor } from "./bindings.js";
 import {
   classifyByHttpStatus,
@@ -133,6 +144,8 @@ export interface BbRuntimeAdapterDeps {
   retryDecisionWaitMs?: number;
   retryDecisionGraceMs?: number;
   envSwitchContinuationWaitMs?: number;
+  /** How long a stage stays open while its thread is quiet after an unfinished turn. */
+  stageHoldLimitMs?: number;
   subscribeThreadSettled?: (
     threadId: string,
     listener: (outcome?: string) => void,
@@ -913,6 +926,14 @@ function getConsumedCompletedCalls(deps: BbRuntimeAdapterDeps): Set<string> {
     if (first !== undefined) set.delete(first);
   }
   return set;
+}
+
+/** Shortly before the time limit of the stage, whose own error would hide why the stage was still open. */
+function stageHoldDeadline(taskId: string): number {
+  if (getActiveStageAbortController(taskId) === null) return Number.POSITIVE_INFINITY;
+  const startedAtMs = Date.parse(findTaskById(taskId)?.stageStartedAt ?? "");
+  if (!Number.isFinite(startedAtMs)) return Number.POSITIVE_INFINITY;
+  return startedAtMs + Math.max(getEnv().AGENT_STAGE_RUN_TIMEOUT_MS, 60_000) - 30_000;
 }
 
 function throwIfEngineStopped(deps: BbRuntimeAdapterDeps): void {
@@ -1937,6 +1958,83 @@ export function createBbRuntimeAdapter(
       call.switchedEnvironmentId ? 1 : 0,
     );
 
+    const holdLimitMs = deps.stageHoldLimitMs ?? STAGE_HOLD_LIMIT_MS;
+    let lastWorkingAtMs = nowFn();
+
+    // The turn has ended but the stage has not: wait, and pause the task with the reason when nothing happens.
+    // A working thread is limited only by the time limit of the stage itself.
+    const holdStage = async (
+      reason: StageHoldReason,
+      turnEndedAtMs: number,
+      working: boolean,
+    ): Promise<void> => {
+      if (state.lastInterruptedReason === "manual-stop") {
+        if (call.taskId && call.taskId !== "standalone") {
+          deps.onManualChildStop?.(call.taskId);
+        }
+        await confirmStopProtocol(deps, call, bbThreadId, state, "owner_stop");
+      }
+      // Steps outside the time limit of a stage have no abort signal: a stop of the cycle is seen only here.
+      const journalled = getRuntimeCallById(deps.sqlite, call.callId);
+      if (journalled && (journalled.stopRequested || journalled.state === "cancelled")) {
+        await confirmStopProtocol(deps, call, bbThreadId, state, "owner_stop");
+      }
+      const nowMs = nowFn();
+      if (working) lastWorkingAtMs = nowMs;
+      const waitedMs = nowMs - Math.max(turnEndedAtMs, lastWorkingAtMs);
+      if (working || (waitedMs < holdLimitMs && nowMs < stageHoldDeadline(call.taskId))) {
+        await waitNextPoll("client/turn/requested");
+        return;
+      }
+      const message = stageHoldExpiredReason(reason, waitedMs);
+      writeHandoffLog("warn", LOG_PREFIX, "Stage was not finished by its agent; pausing the task", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId,
+        reason,
+        waitedMs,
+      });
+      const blockInfo: HandoffBlockInfo = {
+        category: "unknown",
+        adapterCode: STAGE_HOLD_CODE,
+        manualHold: true,
+        message,
+        updatedAt: new Date(nowMs).toISOString(),
+      };
+      updateRuntimeCall(deps.sqlite, call.callId, {
+        state: "failed",
+        blockInfoJson: JSON.stringify(blockInfo),
+        now: blockInfo.updatedAt,
+      });
+      const parentThreadId =
+        readNonEmptyString(runInput.options?.parentThreadId) ??
+        (call.taskId !== "standalone"
+          ? (await deps.resolveTaskThreadContext(call.taskId))?.parentThreadId ?? null
+          : null);
+      if (parentThreadId) deps.onCallStateChanged?.(parentThreadId, call.taskId);
+      throw pauseError(call.taskId, STAGE_HOLD_CODE, message);
+    };
+
+    const replayHistory = async (): Promise<CallReducerState> => {
+      let rebuilt = createInitialCallReducerState({
+        marker: call.marker,
+        minSeq: input.initialState.minSeq,
+        bbThreadId,
+      });
+      while (true) {
+        const histPage = await deps.sdk.threads.events.list({
+          threadId: bbThreadId,
+          order: "asc",
+          afterSeq: String(rebuilt.cursorSeq),
+          limit: "100",
+        });
+        if (histPage.length === 0) break;
+        rebuilt = reduceCallEvents(rebuilt, histPage);
+        if (histPage.length < 100) break;
+      }
+      return rebuilt;
+    };
+
     const hydrateHistoryFromZeroIfNeeded = async (
       page: Awaited<ReturnType<BbRuntimeSdk["threads"]["events"]["list"]>>,
     ): Promise<boolean> => {
@@ -1962,27 +2060,22 @@ export function createBbRuntimeAdapter(
       if (!needsHydration) return false;
 
       hydratedFromZero = true;
-      let rebuilt = createInitialCallReducerState({
-        marker: call.marker,
-        minSeq: input.initialState.minSeq,
-        bbThreadId,
-      });
-      while (true) {
-        const histPage = await deps.sdk.threads.events.list({
-          threadId: bbThreadId,
-          order: "asc",
-          afterSeq: String(rebuilt.cursorSeq),
-          limit: "100",
-        });
-        if (histPage.length === 0) break;
-        rebuilt = reduceCallEvents(rebuilt, histPage);
-        if (histPage.length < 100) break;
-      }
-      state = rebuilt;
+      state = await replayHistory();
       return true;
     };
 
     const drainEvents = async (): Promise<void> => {
+      if (!hydratedFromZero && state.rootRequestId) {
+        // Picked up after a restart: whether the last turn left the stage open is known only from its events.
+        const rebuilt = await replayHistory();
+        hydratedFromZero = true;
+        if (rebuilt.rootRequestId) {
+          // Without a sign of life the stage would be taken for one that never started, and started again.
+          projectActivityCallbacks(runInput, state, rebuilt, input.providerId, nowFn());
+          // The journal does not tell a pinned model from the default one, so past turns are not checked again.
+          state = { ...rebuilt, latestExecution: state.latestExecution, modelFallbacks: state.modelFallbacks };
+        }
+      }
       while (true) {
         const page = await deps.sdk.threads.events.list({
           threadId: bbThreadId,
@@ -2251,7 +2344,31 @@ export function createBbRuntimeAdapter(
         });
       }
 
-      // 2. Check completion of an owned turn
+      // 2. The agent said that it goes on in its next turn
+      if (state.openTurn) {
+        let deleted = false;
+        let working = false;
+        try {
+          const thread = (await deps.sdk.threads.get({ threadId: bbThreadId })) as ThreadResponse;
+          deleted = thread.deletedAt != null;
+          working = isThreadWorking(thread);
+        } catch (getErr) {
+          deleted = readHttpErrorDetails(getErr).httpStatus === 404;
+        }
+        throwIfEngineStopped(deps);
+        if (deleted) {
+          return failWithBbFailure({
+            op: "thread_get",
+            httpStatus: 404,
+            providerCode: "thread_not_found",
+            message: `BB child thread "${bbThreadId}" was deleted or not found`,
+          });
+        }
+        await holdStage("offload", state.openTurn.endedAt, working);
+        continue;
+      }
+
+      // 2a. Check completion of an owned turn
       if (state.finalResultTurnId) {
         // Verify pinned model/tier did not silently drift or fall back
         const reportedModel = state.latestExecution?.model;
@@ -2287,6 +2404,10 @@ export function createBbRuntimeAdapter(
         // Check whether an environment-directory-updated continuation turn is pending or completed
         let liveThread: ThreadResponse | null = null;
         let threadGetError: unknown = null;
+        // The queue is read first: a message that leaves it in between shows up as a working thread.
+        const queued = await deps.sdk.threads.queuedMessages
+          .list({ threadId: bbThreadId })
+          .catch(() => null);
         try {
           liveThread = (await deps.sdk.threads.get({ threadId: bbThreadId })) as ThreadResponse;
         } catch (getErr) {
@@ -2442,6 +2563,18 @@ export function createBbRuntimeAdapter(
           );
         }
 
+        const threadGone =
+          threadGetError !== null && readHttpErrorDetails(threadGetError).httpStatus === 404;
+        if (!threadGone && liveThread?.deletedAt == null) {
+          throwIfEngineStopped(deps);
+          const working = liveThread !== null && isThreadWorking(liveThread);
+          const unreadable = liveThread === null || queued === null;
+          if (working || unreadable || hasReadyQueue(queued, nowFn())) {
+            await holdStage(unreadable ? "unreadable" : "queue", state.finalResultAt ?? 0, working);
+            continue;
+          }
+        }
+
         let resultText = state.finalResultText;
 
         // Guarded `threads.output` fallback ONLY when proven unchanged before & after reading
@@ -2478,7 +2611,8 @@ export function createBbRuntimeAdapter(
                 threadAfter.runtime.displayStatus === "idle" &&
                 (threadAfter.activeBackgroundAgentCount ?? 0) === 0 &&
                 !hasAnyLiveQueuedRow(queueAfter) &&
-                typeof out.output === "string"
+                typeof out.output === "string" &&
+                !endsWithOffload(out.output)
               ) {
                 resultText = out.output;
               }

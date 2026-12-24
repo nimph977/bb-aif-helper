@@ -69,7 +69,9 @@ import { resolveSkillFile } from "../src/project/reader.ts";
 import { pendingConfirmation } from "../src/chat/confirmation.ts";
 import { readChatChecks, resolveObservedReplyGateCheck, type HistoryRow } from "../src/checks/check-history.ts";
 import { START_NOTICE } from "../lib/handoff-core/seam/start-notice.ts";
-import { skillNotFoundError, withSkillNotFoundReason } from "../lib/handoff-core/seam/skill-not-found.ts";
+import { skillNotFoundError } from "../lib/handoff-core/seam/skill-not-found.ts";
+import { withPauseReason } from "../lib/handoff-core/seam/pause-reason.ts";
+import { endsWithOffload } from "../lib/handoff-core/seam/stage-hold.ts";
 import { StageManualBlockError } from "../lib/handoff-core/agent/stageErrorHandler.ts";
 
 const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
@@ -7519,23 +7521,23 @@ test("Skill not found: only this failure of this task gets its own reason, once"
   const input = { skill: "aif-plan", providerId: "claude-code", root: "/work/app" };
   const other = new RuntimeExecutionError("no such model", undefined, "model_not_found", { adapterCode: "bb_provider_not_found" });
   skillNotFoundError({ taskId: "t1", ...input });
-  assert.equal(withSkillNotFoundReason("t1", other), other, "another failure keeps its own error");
+  assert.equal(withPauseReason("t1", other), other, "another failure keeps its own error");
 
   const err = skillNotFoundError({ taskId: "t1", ...input });
   const wrapped = new Error("Runtime request failed", { cause: err });
-  assert.equal(withSkillNotFoundReason("t2", wrapped), wrapped, "another task");
-  const own = withSkillNotFoundReason("t1", wrapped);
+  assert.equal(withPauseReason("t2", wrapped), wrapped, "another task");
+  const own = withPauseReason("t1", wrapped);
   assert.ok(own instanceof StageManualBlockError);
   assert.match(own.message, /«aif-plan».*«claude-code».*«\/work\/app».*trustedAifDirs/s);
-  assert.equal(withSkillNotFoundReason("t1", wrapped), wrapped, "the reason is used once");
+  assert.equal(withPauseReason("t1", wrapped), wrapped, "the reason is used once");
 
   const nested = Object.assign(new StageManualBlockError("Verify remediation failed."), { cause: skillNotFoundError({ taskId: "t1", ...input, skill: "aif-fix" }) });
-  const step = withSkillNotFoundReason("t1", nested);
+  const step = withPauseReason("t1", nested);
   assert.ok(step instanceof StageManualBlockError);
   assert.match(step.blockedReason, /^Скилл не найден: «aif-fix».*незавершённые правки/s);
   skillNotFoundError({ taskId: "t1", ...input });
   const unrelated = new StageManualBlockError("Verify remediation failed.");
-  assert.equal(withSkillNotFoundReason("t1", unrelated), unrelated, "an old reason does not rename another pause");
+  assert.equal(withPauseReason("t1", unrelated), unrelated, "an old reason does not rename another pause");
 });
 
 async function runUnlistedModelCall(
@@ -7768,4 +7770,380 @@ test("Unlisted model: an unexplained provider failure is not retried as transpor
   const listed = await runUnlistedModelCall(t, { model: "claude-listed", turn: failedTurn("unknown", null) });
   assert.equal(listed.error?.category, "transport");
   assert.equal(listed.error?.message, "Provider error");
+});
+
+const OFFLOAD = "Context is full, saved the state.\n\nРАЗГРУЗКА: /home/user/thread-storage/thr_1/zapiska.md";
+
+test("Stage hold: only the last line outside quotes and code blocks counts as an offload", () => {
+  const line = "РАЗГРУЗКА: /home/user/state.md";
+  for (const text of [line, `Done.\n${line}\n\n`, `**${line}**`, "РАЗГРУЗКА, жду: /home/user/state.md", `\`\`\`sh\nls\n\`\`\`\n${line}`]) {
+    assert.equal(endsWithOffload(text), true, text);
+  }
+  for (const text of [
+    null, "", "Plan is ready.", `${line}\nPlan is ready.`, `> ${line}`, `- ${line}`, `\`\`\`\n${line}\n\`\`\``, `\`\`\`\n${line}`,
+    `I will end with ${line}`, "РАЗГРУЗКА: state.md", "РАЗГРУЗКА:",
+  ]) {
+    assert.equal(endsWithOffload(text), false, String(text));
+  }
+});
+
+type HoldStep = { events?: ThreadEventRow[]; status?: "idle" | "active"; agents?: number; queue?: ReturnType<typeof makeQueueEntry>[]; getError?: unknown };
+
+/** One planner call; every poll of the events moves the thread to the next step and the clock by a minute. */
+async function runHeldStage(
+  t: test.TestContext,
+  steps: (id: string, marker: string) => HoldStep[],
+  opts: { onPoll?: (poll: number, sqlite: Database.Database) => void } = {},
+) {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  let nowMs = 20_000;
+  let polls = 0;
+  let script: HoldStep[] = [];
+  const step = () => script[Math.min(polls, script.length) - 1] ?? {};
+  const id = "thr_hold";
+  const thread = () =>
+    makeThreadResponse({
+      id,
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_1",
+      environmentId: "env_1",
+      providerId: "codex",
+      status: step().status ?? "idle",
+      runtime: threadRuntime(step().status ?? "idle"),
+      activeBackgroundAgentCount: step().agents ?? 0,
+    });
+  const sdk: BbRuntimeSdk = {
+    providers: { list: async () => [makeProvider("codex")], models: async () => makeModelsResponse("gpt-5.4") },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        script = steps(id, extractMarkerFromSpawnInput(args.input as Array<{ type: string; text?: string }>)!);
+        return thread();
+      },
+      send: async () => { throw new Error("unexpected send"); },
+      get: async () => {
+        if (step().getError) throw step().getError;
+        return thread();
+      },
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => stopOk(),
+      events: {
+        list: async (args) => {
+          polls += 1;
+          nowMs += 60_000;
+          opts.onPoll?.(polls, sqlite);
+          return queryMockEvents(script.slice(0, polls).flatMap((s) => s.events ?? []), args);
+        },
+      },
+      queuedMessages: { list: async () => step().queue ?? [] },
+    },
+  };
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 1,
+    now: () => nowMs,
+    resolveTaskThreadContext: () => ({ projectId: "bb_proj_1", parentThreadId: "thr_parent_1", environmentId: "env_1", hostId: "host_1", rootPath: tmpRoot }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+  const outcome = await adapter
+    .run({
+      runtimeId: "codex",
+      providerId: "codex",
+      transport: RuntimeTransport.SDK,
+      projectRoot: tmpRoot,
+      workflowKind: "planner",
+      prompt: "Plan",
+      usageContext: { source: UsageSource.SUBAGENT, taskId: "task_hold" },
+    })
+    .then((result) => ({ text: result.outputText, error: null }), (error: RuntimeExecutionError) => ({ text: null, error }));
+  const call = sqlite.prepare("SELECT state, block_info_json FROM aifh_runtime_calls").get() as { state: string; block_info_json: string | null };
+  return { ...outcome, polls, call };
+}
+
+function holdTurn(id: string, seq: number, turn: number, text: string, req: { marker?: string; requestId?: string } | null = {}): ThreadEventRow[] {
+  const requestId = `req_hold_${turn}`;
+  return [
+    ...(req ? [evRequested(id, seq, { requestId, marker: req.marker, text: "go on", initiator: "user", senderThreadId: null })] : []),
+    evTurnStarted(id, seq + 1, `turn_${turn}`),
+    ...(req ? [evAccepted(id, seq + 2, requestId, `turn_${turn}`)] : []),
+    evAgentMessage(id, seq + 3, `turn_${turn}`, text),
+    evTurnCompleted(id, seq + 4, `turn_${turn}`, "completed"),
+  ];
+}
+
+test("Stage hold: an ordinary turn closes the stage at the first look, also with an alarm set for later", async (t) => {
+  const alarm = makeQueueEntry({ sendAt: 9_999_999_999_999 });
+  const res = await runHeldStage(t, (id, marker) => [{ events: holdTurn(id, 1, 1, "Plan", { marker }), queue: [alarm] }]);
+  assert.equal(res.text, "Plan");
+  assert.equal(res.polls, 1);
+});
+
+test("Stage hold: an offload keeps the stage open and the result comes from the last turn", async (t) => {
+  for (const marker of [true, false]) {
+    await t.test(marker ? "resumed with the first message, marker included" : "resumed with another message", async (t) => {
+      const res = await runHeldStage(t, (id, own) => [
+        { events: holdTurn(id, 1, 1, OFFLOAD, { marker: own }) },
+        {},
+        { events: holdTurn(id, 11, 2, OFFLOAD, { marker: marker ? own : undefined }) },
+        {},
+        { events: holdTurn(id, 21, 3, "Final plan", { marker: marker ? own : undefined }) },
+      ]);
+      assert.equal(res.error, null);
+      assert.equal(res.text, "Final plan");
+      assert.equal(res.call.state, "completed");
+    });
+  }
+});
+
+test("Stage hold: a busy thread, a background agent and a ready message keep the stage open", async (t) => {
+  const busy: Record<string, HoldStep> = {
+    "working thread": { status: "active" },
+    "background agent": { agents: 1 },
+    "ready message": { queue: [makeQueueEntry({ sendAt: null })] },
+    "message that is due": { queue: [makeQueueEntry({ sendAt: 1 })] },
+    "unreadable thread": { getError: new Error("socket closed") },
+  };
+  for (const [name, step] of Object.entries(busy)) {
+    await t.test(name, async (t) => {
+      const res = await runHeldStage(t, (id, marker) => [
+        { ...step, events: holdTurn(id, 1, 1, "Interim", { marker }) },
+        step,
+        // A finished background task starts its turn without a request.
+        { events: holdTurn(id, 11, 2, "Final plan", null) },
+      ]);
+      assert.equal(res.text, "Final plan");
+      assert.equal(res.polls, 3);
+    });
+  }
+  const dead = makeQueueEntry({ state: "failed_exhausted" });
+  assert.equal((await runHeldStage(t, (id, marker) => [{ queue: [dead], events: holdTurn(id, 1, 1, "Plan", { marker }) }])).polls, 1);
+});
+
+test("Stage hold: a quiet thread pauses the stage with its own reason, a working one does not", async (t) => {
+  const cases: Array<[string, HoldStep, string, RegExp]> = [
+    ["offload", {}, OFFLOAD, /«РАЗГРУЗКА».*15 мин/],
+    ["queue", { queue: [makeQueueEntry()] }, "Plan", /сообщение из очереди.*15 мин/],
+    ["unreadable", { getError: new Error("socket closed") }, "Plan", /не удалось прочитать.*15 мин/],
+  ];
+  for (const [name, step, text, reason] of cases) {
+    await t.test(name, async (t) => {
+      const res = await runHeldStage(t, (id, marker) => [{ ...step, events: holdTurn(id, 1, 1, text, { marker }) }, step]);
+      assert.equal(res.error?.adapterCode, "bb_stage_not_finished");
+      assert.equal(res.call.state, "failed");
+      const block = JSON.parse(res.call.block_info_json!) as { message: string; manualHold: boolean };
+      assert.equal(block.manualHold, true);
+      assert.match(block.message, reason);
+      const paused = withPauseReason("task_hold", new Error("Runtime request failed", { cause: res.error }));
+      assert.ok(paused instanceof StageManualBlockError);
+      assert.match(paused.blockedReason, reason);
+    });
+  }
+  await t.test("the limit counts from the last time the thread worked", async (t) => {
+    const res = await runHeldStage(t, (id, marker) => [
+      { events: holdTurn(id, 1, 1, OFFLOAD, { marker }) },
+      ...Array.from({ length: 30 }, (): HoldStep => ({ status: "active" })),
+      ...Array.from({ length: 10 }, (): HoldStep => ({})),
+      { events: holdTurn(id, 11, 2, "Final plan") },
+    ]);
+    assert.equal(res.text, "Final plan");
+  });
+});
+
+test("Stage hold: a failed next turn and a deleted thread fail the stage as before", async (t) => {
+  const failed = await runHeldStage(t, (id, marker) => [
+    { events: holdTurn(id, 1, 1, OFFLOAD, { marker }) },
+    { events: [
+      evRequested(id, 11, { requestId: "req_2", text: "go on" }),
+      evTurnStarted(id, 12, "turn_2"),
+      evAccepted(id, 13, "req_2", "turn_2"),
+      evTurnCompleted(id, 14, "turn_2", "failed", "provider is down"),
+    ] },
+  ]);
+  assert.equal(failed.text, null);
+  assert.notEqual(failed.error?.adapterCode, "bb_stage_not_finished");
+  assert.equal(failed.call.state, "failed");
+
+  const gone = await runHeldStage(t, (id, marker) => [
+    { events: holdTurn(id, 1, 1, OFFLOAD, { marker }) },
+    { getError: Object.assign(new Error("not found"), { status: 404 }) },
+  ]);
+  assert.match(gone.call.block_info_json!, /thread/);
+  assert.notEqual(gone.error?.adapterCode, "bb_stage_not_finished");
+});
+
+test("Stage hold: it survives a restart of the plugin, both the wait and its limit", async (t) => {
+  for (const scenario of ["resumed", "never resumed", "ready message", "finished meanwhile, long history"] as const) {
+    await t.test(scenario, async (t) => {
+      const { sqlite, tmpRoot } = setupTestEnv(t);
+      const parent = "thr_parent_hold";
+      const child = "thr_child_hold";
+      const marker = "aifh_hold_restart";
+      const long = scenario === "finished meanwhile, long history";
+      const plan = "## Plan\n- [ ] Task 1: resumed after the restart";
+      // BB ran its own default model, which the journal does not know: it keeps the default of the catalog.
+      const execution = { model: "gpt-user-default", reasoningLevel: "medium", serviceTier: "default", permissionMode: "auto", source: "client/thread/start" } as const;
+      const first = holdTurn(child, 1, 1, long ? plan : scenario === "ready message" ? "Interim" : OFFLOAD, { marker });
+      first[0] = evRequested(child, 1, { requestId: "req_hold_1", marker, text: "Plan", execution });
+      if (long) {
+        const [message, completed] = first.splice(3);
+        const delta = (seq: number) => ({ ...evTurnStarted(child, seq, "turn_1"), type: "item/agentMessage/delta", data: { providerThreadId: "prov_thr_1", itemId: "i", delta: "x" } }) as ThreadEventRow;
+        for (let seq = 4; seq <= 6000; seq += 1) first.push(delta(seq));
+        first.push({ ...message!, seq: 6001 }, { ...completed!, seq: 6002 });
+      }
+      const events = new Map<string, ThreadEventRow[]>([[child, first]]);
+      let queue = scenario === "ready message" ? [makeQueueEntry()] : [];
+      let spawns = 0;
+      const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+        providers: { list: async () => [makeProvider("codex")], models: async () => makeModelsResponse("gpt-5.4") },
+        projects: { commands: async () => ({ commands: [] }) },
+        threads: {
+          spawn: async () => { spawns += 1; throw new Error("stop after the planner"); },
+          send: async () => { throw new Error("unexpected send"); },
+          archive: async () => ({ archivedCount: 0, threadIds: [] } as never),
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: "bb_proj_1", environmentId: "env_1", status: "idle", runtime: threadRuntime("idle") }),
+          list: async () => [],
+          output: async () => ({ output: null }),
+          stop: async () => stopOk(),
+          events: { list: async (args) => queryMockEvents(events.get(args.threadId) ?? [], args) },
+          queuedMessages: { list: async ({ threadId }) => (threadId === child ? queue : []) },
+        },
+      };
+      const start = () => startHandoffCore({ sqlite, sdk, autoStart: false, pollIntervalMs: 5, stageHoldLimitMs: scenario === "never resumed" ? 200 : 60_000 });
+      const before = start();
+      await before.threadBridge.enable({ threadId: parent, projectId: "bb_proj_1", environmentId: "env_1", hostId: "host_1", rootPath: tmpRoot, explore: false, grilling: false });
+      events.set(parent, [
+        evRequested(parent, 1, { requestId: "req_parent", initiator: "user", senderThreadId: null, text: "Build auth" }),
+        evAccepted(parent, 2, "req_parent", "turn_parent"),
+      ]);
+      const taskId = (await before.threadBridge.ensureIntake(parent)).taskId!;
+      await before.stop();
+      // The plugin went away after it had read the turn; the task is still locked by the previous process.
+      sqlite.prepare("UPDATE tasks SET status = 'planning', stage_attempt_id = 'attempt_hold', locked_by = 'old', locked_until = ? WHERE id = ?")
+        .run(new Date(Date.now() + 3_600_000).toISOString(), taskId);
+      createRuntimeCall(sqlite, {
+        callId: "call_hold", taskId, stageAttemptId: "attempt_hold", workflowKind: "planner", logicalSlot: "planner", iteration: 1,
+        bbThreadId: child, environmentId: "env_1", providerId: "codex", model: "gpt-5.4", rootRequestId: "req_hold_1", turnId: "turn_1",
+        marker, cursorSeq: long ? 6000 : 5, state: "running",
+      });
+
+      const engine = start();
+      t.after(() => engine.stop());
+      // The wait is longer than the time given to an agent for its first sign of life.
+      configureHandoffEnv({ AGENT_FIRST_ACTIVITY_TIMEOUT_MS: 30 });
+      const poll = engine.pollOnce();
+      if (long) {
+        await poll;
+        assert.equal(getRuntimeCallById(sqlite, "call_hold")!.state, "completed");
+        assert.match(findTaskById(taskId)!.plan ?? "", /resumed after the restart/);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(getRuntimeCallById(sqlite, "call_hold")!.state, "running");
+      assert.equal(findTaskById(taskId)!.status, "planning");
+      // Another look while the stage waits must not start it a second time.
+      await engine.reconcileNow();
+      assert.equal(findTaskById(taskId)!.lockedBy, COORDINATOR_ID);
+      assert.equal(spawns, 0);
+
+      if (scenario !== "never resumed") {
+        queue = [];
+        events.get(child)!.push(...holdTurn(child, 11, 2, plan));
+      }
+      await poll;
+      const call = getRuntimeCallById(sqlite, "call_hold")!;
+      const task = findTaskById(taskId)!;
+      if (scenario === "never resumed") {
+        assert.equal(call.state, "failed");
+        assert.equal(task.status, "blocked_external");
+        assert.equal(task.retryAfter, null);
+        assert.match(task.blockedReason ?? "", /Этап не завершён: .*«РАЗГРУЗКА»/);
+        assert.equal(spawns, 0);
+      } else {
+        assert.equal(call.state, "completed");
+        assert.match(task.plan ?? "", /resumed after the restart/);
+      }
+    });
+  }
+});
+
+test("Stage hold: a turn of a subagent is neither the next turn nor its end", async (t) => {
+  const nested = (id: string, seq: number): ThreadEventRow => {
+    const event = evTurnStarted(id, seq, "nested", "prov_child") as Extract<ThreadEventRow, { type: "turn/started" }>;
+    return { ...event, data: { ...event.data, parentToolCallId: "call_spawn" } };
+  };
+  for (const text of [OFFLOAD, "Interim"]) {
+    const res = await runHeldStage(t, (id, marker) => [
+      { events: holdTurn(id, 1, 1, text, { marker }), agents: 1 },
+      { events: [nested(id, 10)], agents: 1 },
+      { events: holdTurn(id, 21, 2, "Final plan", text === OFFLOAD ? {} : null), agents: 1 },
+      { events: [evTurnCompleted(id, 30, "nested", "completed")] },
+    ]);
+    assert.equal(res.error, null);
+    assert.equal(res.text, "Final plan");
+  }
+});
+
+test("Stage hold: the first message sent again while another message is answered is not a second task", async (t) => {
+  const res = await runHeldStage(t, (id, marker) => [
+    { events: holdTurn(id, 1, 1, OFFLOAD, { marker }) },
+    { events: holdTurn(id, 11, 2, "").slice(0, 3), status: "active" },
+    { events: [evRequested(id, 21, { requestId: "req_again", marker, text: "Plan" })], status: "active" },
+    { events: [evAgentMessage(id, 22, "turn_2", "Final plan"), evTurnCompleted(id, 23, "turn_2", "completed")] },
+  ]);
+  assert.equal(res.error, null);
+  assert.equal(res.text, "Final plan");
+});
+
+test("Stage hold: a stop of the cycle ends the wait although no abort signal and no event report it", async (t) => {
+  const res = await runHeldStage(
+    t,
+    (id, marker) => [{ events: holdTurn(id, 1, 1, OFFLOAD, { marker }) }, {}, {}, {}, { events: holdTurn(id, 11, 2, "Too late", { marker }) }],
+    { onPoll: (poll, sqlite) => { if (poll === 3) sqlite.prepare("UPDATE aifh_runtime_calls SET stop_requested = 1, state = 'cancelled'").run(); } },
+  );
+  assert.equal(res.text, null);
+  assert.equal(res.error?.adapterCode, "bb_stopped");
+  assert.equal(res.call.state, "cancelled");
+});
+
+test("Stage hold: after a restart the task is unlocked only when no parallel call of the stage works", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const marker = (id: string) => `aifh_${id}`;
+  const events = new Map<string, ThreadEventRow[]>([
+    ["thr_review", holdTurn("thr_review", 1, 1, OFFLOAD, { marker: marker("thr_review") })],
+    ["thr_security", holdTurn("thr_security", 1, 1, "Security report", { marker: marker("thr_security") }).slice(0, 3)],
+  ]);
+  const sdk = {
+    threads: {
+      get: async ({ threadId }: { threadId: string }) => {
+        const status = events.get(threadId)!.length < 5 ? "active" : "idle";
+        return makeThreadResponse({ id: threadId, projectId: "bb_proj_1", environmentId: "env_1", status, runtime: threadRuntime(status) });
+      },
+      events: { list: async (args: Parameters<typeof queryMockEvents>[1] & { threadId: string }) => queryMockEvents(events.get(args.threadId) ?? [], args) },
+      queuedMessages: { list: async () => [] },
+      list: async () => [],
+    },
+  } as unknown as BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk;
+  const project = createProject({ name: "Parallel", rootPath: tmpRoot })!;
+  const task = (await createTask({ projectId: project.id, title: "Parallel review", description: "D" }))!;
+  sqlite.prepare("UPDATE tasks SET status = 'review', stage_attempt_id = 'attempt_p', locked_by = 'old' WHERE id = ?").run(task.id);
+  for (const [slot, id] of [["reviewer", "thr_review"], ["review-security", "thr_security"]] as const) {
+    createRuntimeCall(sqlite, {
+      callId: `call_${id}`, taskId: task.id, stageAttemptId: "attempt_p", workflowKind: slot, logicalSlot: slot, iteration: 1,
+      bbThreadId: id, environmentId: "env_1", providerId: "codex", model: "gpt-5.4", marker: marker(id), state: "running",
+    });
+  }
+  const engine = startHandoffCore({ sqlite, sdk, autoStart: false, pollIntervalMs: 5 });
+  t.after(() => engine.stop());
+  await engine.reconcileNow();
+  assert.equal(findTaskById(task.id)!.lockedBy, COORDINATOR_ID, "the second reviewer still works");
+  events.get("thr_security")!.push(...holdTurn("thr_security", 1, 1, "Security report").slice(3));
+  await engine.reconcileNow();
+  await engine.reconcileNow();
+  assert.equal(getRuntimeCallById(sqlite, "call_thr_security")!.state, "completed");
+  assert.equal(getRuntimeCallById(sqlite, "call_thr_review")!.state, "running");
+  const row = findTaskById(task.id)!;
+  assert.equal(row.lockedBy, null);
+  assert.equal(row.stageAttemptId, "attempt_p", "the coordinator goes on with the same attempt");
 });

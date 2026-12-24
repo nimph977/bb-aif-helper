@@ -58,7 +58,7 @@ import {
 } from "./gitBranch.js";
 import { flushActivityQueue } from "./hooks.js";
 import { getProjectConfigRefusal } from "../seam/host-config.js";
-import { withSkillNotFoundReason } from "../seam/skill-not-found.js";
+import { withPauseReason } from "../seam/pause-reason.js";
 import {
   notifyTaskBroadcast,
   notifyProjectBroadcast,
@@ -895,7 +895,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       stageLabel: stage.label,
       sourceStatus,
       retryCount: task.retryCount ?? 0,
-      err: withSkillNotFoundReason(task.id, err),
+      err: withPauseReason(task.id, err),
     });
 
     switch (recovery.kind) {
