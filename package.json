@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-aif-chat",
-  "version": "0.8.41-ours.5",
+  "version": "0.8.41-ours.6",
   "type": "module",
   "description": "AI Factory and AIFHub helper for BB: workflow panel, versions, progress and command suggestions.",
   "repository": {
