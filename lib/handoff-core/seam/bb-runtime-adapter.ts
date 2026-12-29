@@ -1,9 +1,17 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
-import { z } from "zod";
 import { getActiveStageAbortController } from "../agent/stageAbort.js";
 import { pauseError } from "./pause-reason.js";
+import {
+  getStageRetryWaitMs,
+  hasQueuedRetry,
+  isThreadUnsettled,
+  latestRequestId,
+  readProviderRetryDecision,
+  RETRY_DECISION_WAIT_MS,
+  setStageRetryWaiting,
+} from "./provider-retry.js";
 import { skillNotFoundError } from "./skill-not-found.js";
 import {
   endsWithOffload,
@@ -255,20 +263,6 @@ function readHttpErrorDetails(err: unknown): {
       readNonEmptyString(bodyRec?.code) ??
       readNonEmptyString(bodyRec?.reason),
   };
-}
-
-function isRpcNotFoundError(err: unknown): boolean {
-  const details = readHttpErrorDetails(err);
-  if (details.httpStatus === 404) return true;
-  if (
-    details.code &&
-    ["not_found", "plugin_not_found", "method_not_found", "plugin_not_installed"].includes(
-      details.code.toLowerCase(),
-    )
-  ) {
-    return true;
-  }
-  return false;
 }
 
 function mapProviderRateLimitToSnapshot(
@@ -786,51 +780,6 @@ function hasAnyLiveQueuedRow(rows: readonly ThreadQueuedMessage[]): boolean {
   return rows.some(isLiveQueuedRow);
 }
 
-function parseDecisionForFamily(
-  raw: unknown,
-  knownRequestIds: ReadonlySet<string>,
-): { kind: "retry" | "no_retry" | "unknown"; sendAt?: number | null } {
-  if (!raw || typeof raw !== "object") return { kind: "unknown" };
-  const record = raw as Record<string, unknown>;
-  const candidate =
-    record.decision && typeof record.decision === "object"
-      ? (record.decision as Record<string, unknown>)
-      : record;
-
-  const targetReqId =
-    readNonEmptyString(candidate.requestId) ??
-    readNonEmptyString(candidate.turnRequestId) ??
-    readNonEmptyString(candidate.retryOfTurnRequestId);
-  if (targetReqId && !knownRequestIds.has(targetReqId)) {
-    return { kind: "unknown" };
-  }
-
-  const sendAt = typeof candidate.sendAt === "number" ? candidate.sendAt : null;
-  if (candidate.willRetry === true) {
-    return { kind: "retry", sendAt };
-  }
-  if (candidate.willRetry === false) {
-    return { kind: "no_retry" };
-  }
-
-  const decisionStr =
-    readNonEmptyString(candidate.decision)?.toLowerCase() ??
-    readNonEmptyString(candidate.action)?.toLowerCase() ??
-    readNonEmptyString(candidate.status)?.toLowerCase();
-  if (decisionStr && ["retry", "scheduled", "wait", "queued", "retrying"].includes(decisionStr)) {
-    return { kind: "retry", sendAt };
-  }
-  if (
-    decisionStr &&
-    ["no_retry", "noretry", "exhausted", "skip", "skipped", "give_up", "rejected", "none"].includes(
-      decisionStr,
-    )
-  ) {
-    return { kind: "no_retry" };
-  }
-  return { kind: "unknown" };
-}
-
 function isThreadConfirmedStopped(
   thread: ThreadResponse,
   queuedRows: readonly ThreadQueuedMessage[],
@@ -929,11 +878,12 @@ function getConsumedCompletedCalls(deps: BbRuntimeAdapterDeps): Set<string> {
 }
 
 /** Shortly before the time limit of the stage, whose own error would hide why the stage was still open. */
-function stageHoldDeadline(taskId: string): number {
+function stageHoldDeadline(taskId: string, nowMs: number): number {
   if (getActiveStageAbortController(taskId) === null) return Number.POSITIVE_INFINITY;
   const startedAtMs = Date.parse(findTaskById(taskId)?.stageStartedAt ?? "");
   if (!Number.isFinite(startedAtMs)) return Number.POSITIVE_INFINITY;
-  return startedAtMs + Math.max(getEnv().AGENT_STAGE_RUN_TIMEOUT_MS, 60_000) - 30_000;
+  const limitMs = Math.max(getEnv().AGENT_STAGE_RUN_TIMEOUT_MS, 60_000) + getStageRetryWaitMs(taskId, nowMs);
+  return startedAtMs + limitMs - 30_000;
 }
 
 function throwIfEngineStopped(deps: BbRuntimeAdapterDeps): void {
@@ -1938,7 +1888,7 @@ export function createBbRuntimeAdapter(
     const { deps, runInput, call, bbThreadId } = input;
     const nowFn = deps.now ?? Date.now;
     const pollMs = deps.pollIntervalMs ?? 250;
-    const retryWaitMs = deps.retryDecisionWaitMs ?? 60_000;
+    const retryWaitMs = deps.retryDecisionWaitMs ?? RETRY_DECISION_WAIT_MS;
     const retryGraceMs = deps.retryDecisionGraceMs ?? 1_500;
     const envSwitchWaitMs = deps.envSwitchContinuationWaitMs ?? 15_000;
     const abortSignal = runInput.execution?.abortController?.signal;
@@ -1948,6 +1898,7 @@ export function createBbRuntimeAdapter(
     let lastFailureHandledSeq = 0;
     let retryWaitStartedAtMs: number | null = null;
     let retryGraceStartedAtMs: number | null = null;
+    let retryWaitReported = false;
     let lastEmittedCursorSeq = state.cursorSeq;
     let lastPersistedPendingEnvSwitchTurnId: string | null = call.pendingEnvSwitchTurnId;
     let lastObservedEnvironmentId: string = call.switchedEnvironmentId ?? call.environmentId;
@@ -1960,6 +1911,14 @@ export function createBbRuntimeAdapter(
 
     const holdLimitMs = deps.stageHoldLimitMs ?? STAGE_HOLD_LIMIT_MS;
     let lastWorkingAtMs = nowFn();
+
+    // Steps outside the time limit of a stage have no abort signal: a stop of the cycle is seen only in the journal.
+    const stopIfCancelled = async (): Promise<void> => {
+      const journalled = getRuntimeCallById(deps.sqlite, call.callId);
+      if (journalled && (journalled.stopRequested || journalled.state === "cancelled")) {
+        await confirmStopProtocol(deps, call, bbThreadId, state, "owner_stop");
+      }
+    };
 
     // The turn has ended but the stage has not: wait, and pause the task with the reason when nothing happens.
     // A working thread is limited only by the time limit of the stage itself.
@@ -1974,15 +1933,11 @@ export function createBbRuntimeAdapter(
         }
         await confirmStopProtocol(deps, call, bbThreadId, state, "owner_stop");
       }
-      // Steps outside the time limit of a stage have no abort signal: a stop of the cycle is seen only here.
-      const journalled = getRuntimeCallById(deps.sqlite, call.callId);
-      if (journalled && (journalled.stopRequested || journalled.state === "cancelled")) {
-        await confirmStopProtocol(deps, call, bbThreadId, state, "owner_stop");
-      }
+      await stopIfCancelled();
       const nowMs = nowFn();
       if (working) lastWorkingAtMs = nowMs;
       const waitedMs = nowMs - Math.max(turnEndedAtMs, lastWorkingAtMs);
-      if (working || (waitedMs < holdLimitMs && nowMs < stageHoldDeadline(call.taskId))) {
+      if (working || (waitedMs < holdLimitMs && nowMs < stageHoldDeadline(call.taskId, nowMs))) {
         await waitNextPoll("client/turn/requested");
         return;
       }
@@ -2725,6 +2680,20 @@ export function createBbRuntimeAdapter(
         (row) => row.state === "failed_exhausted" && isOwnedQueuedRow(row, knownRequestIds, call.marker),
       );
 
+      const retryQueued = hasQueuedRetry(queuedRows, state);
+      setStageRetryWaiting(call.taskId, call.callId, retryQueued, nowFn());
+      if (retryQueued && !retryWaitReported) {
+        // The first turn may have failed before any activity: without a sign of life the stage would be started again.
+        retryWaitReported = true;
+        runInput.execution?.onEvent?.({
+          type: "bb:activity",
+          timestamp: new Date(nowFn()).toISOString(),
+          level: "debug",
+          message: "BB child thread waits for a retry of its failed turn",
+          data: { bbThreadId, turnId: state.turnId, cursorSeq: state.cursorSeq },
+        });
+      }
+
       // Find the newest failure that is NOT superseded by an active or newer request
       const latestFailure =
         state.failures.length > 0 ? state.failures[state.failures.length - 1]! : null;
@@ -2733,7 +2702,7 @@ export function createBbRuntimeAdapter(
         (latestFailure.seq ?? 0) > lastFailureHandledSeq &&
         !state.activeTurnId;
 
-      const latestReqId = Object.keys(state.requestGraph).pop() ?? state.rootRequestId;
+      const latestReqId = latestRequestId(state);
       const latestReqRejected =
         latestReqId != null && state.rejectedRequestIds.includes(latestReqId);
 
@@ -2772,6 +2741,22 @@ export function createBbRuntimeAdapter(
           });
         }
 
+        await stopIfCancelled();
+
+        // bb has already sent the retry and its turn is about to start: the same agent goes on.
+        if (state.pendingRetryRequestId) {
+          if (isThreadUnsettled(thread)) {
+            retryWaitStartedAtMs = null;
+            await waitNextPoll();
+            continue;
+          }
+          retryWaitStartedAtMs ??= nowFn();
+          if (nowFn() - retryWaitStartedAtMs <= retryWaitMs) {
+            await sleepWithAbort(pollMs, abortSignal);
+            continue;
+          }
+        }
+
         if (exhaustedOwnedQueue) {
           return failWithBbFailure(
             latestFailure ?? {
@@ -2781,30 +2766,14 @@ export function createBbRuntimeAdapter(
           );
         }
 
-        // Consult `provider-retry` plugin RPC if available
-        let decisionResult: { kind: "retry" | "no_retry" | "unknown"; sendAt?: number | null } = {
-          kind: "unknown",
-        };
-        let pluginAbsent = !deps.sdk.plugins?.callRpc;
-        let decisionUnavailable = false;
-
-        if (deps.sdk.plugins?.callRpc) {
-          try {
-            const rawDecision = await deps.sdk.plugins.callRpc({
-              pluginId: "provider-retry",
-              method: "decision.get",
-              input: { threadId: bbThreadId },
-              outputSchema: z.unknown(),
-            });
-            decisionResult = parseDecisionForFamily(rawDecision, knownRequestIds);
-          } catch (rpcErr) {
-            if (isRpcNotFoundError(rpcErr)) {
-              pluginAbsent = true;
-            } else {
-              decisionUnavailable = true;
-            }
-          }
-        }
+        const decisionResult = await readProviderRetryDecision({
+          callRpc: deps.sdk.plugins?.callRpc,
+          threadId: bbThreadId,
+          providerId: input.providerId,
+          failedRequestId: latestRequestId(state),
+          failure: latestFailure,
+        });
+        const pluginAbsent = decisionResult.kind === "absent";
 
         if (decisionResult.kind === "no_retry") {
           return failWithBbFailure(
@@ -2815,20 +2784,21 @@ export function createBbRuntimeAdapter(
           );
         }
 
-        if (decisionResult.kind === "retry") {
+        // Not decided yet, or decided but on its way between the queue and the thread.
+        if (decisionResult.kind === "retry" || decisionResult.kind === "pending") {
           retryWaitStartedAtMs ??= nowFn();
           if (nowFn() - retryWaitStartedAtMs <= retryWaitMs) {
-            writeHandoffLog("debug", LOG_PREFIX, "Waiting for provider-retry scheduled attempt", {
+            writeHandoffLog("debug", LOG_PREFIX, "Waiting for provider-retry", {
               callId: call.callId,
               bbThreadId,
-              sendAt: decisionResult.sendAt ?? null,
+              decision: decisionResult.kind,
             });
             await sleepWithAbort(pollMs, abortSignal);
             continue;
           }
         }
 
-        if (decisionUnavailable && latestFailure?.willRetry === true) {
+        if (decisionResult.unavailable && latestFailure?.willRetry === true) {
           retryGraceStartedAtMs ??= nowFn();
           if (nowFn() - retryGraceStartedAtMs <= retryGraceMs) {
             await sleepWithAbort(pollMs, abortSignal);
@@ -2889,6 +2859,7 @@ export function createBbRuntimeAdapter(
     }
     } finally {
       unsubscribeSettled?.();
+      setStageRetryWaiting(call.taskId, call.callId, false, nowFn());
     }
   }
 

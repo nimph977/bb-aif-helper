@@ -945,6 +945,11 @@ export interface CallReducerState {
   foreignTurnCompletedAfterLastOwned: boolean;
   activeForeignTurnId: string | null;
   failures: BbFailure[];
+  lastFailureAt: number | null;
+  /** A retry of a failed turn that bb has sent but whose turn has not started yet. */
+  pendingRetryRequestId: string | null;
+  /** Time between failed turns and their retries: waiting, not work. */
+  retryWaitedMs: number;
   latestRateLimits: ProviderRateLimitState | null;
   latestRateLimitsAt: number | null;
   latestExecution: CallReducerExecutionSnapshot | null;
@@ -1012,6 +1017,9 @@ export function createInitialCallReducerState(
     foreignTurnCompletedAfterLastOwned: false,
     activeForeignTurnId: null,
     failures: [],
+    lastFailureAt: null,
+    pendingRetryRequestId: null,
+    retryWaitedMs: 0,
     latestRateLimits: null,
     latestRateLimitsAt: null,
     latestExecution: null,
@@ -1221,6 +1229,11 @@ export function reduceCallEvents(
               }
             } else {
               state.requestGraph[requestId] = retryOfRequestId;
+              state.pendingRetryRequestId = requestId;
+              if (state.lastFailureAt !== null) {
+                state.retryWaitedMs += Math.max(0, event.createdAt - state.lastFailureAt);
+                state.lastFailureAt = null;
+              }
             }
             if (state.pendingEnvSwitchRequestIds.includes(retryOfRequestId)) {
               state.pendingEnvSwitchRequestIds = state.pendingEnvSwitchRequestIds.filter(
@@ -1340,6 +1353,8 @@ export function reduceCallEvents(
           );
           state.pendingThreadScopeRequestId = null;
           state.lastFailureSeq = event.seq;
+          state.lastFailureAt = event.createdAt;
+          state.pendingRetryRequestId = null;
           state.failures.push({
             op: "turn_rejected",
             requestId,
@@ -1387,6 +1402,7 @@ export function reduceCallEvents(
             addUnique(state.acceptedTurnIds, scope.turnId);
             state.turnId = scope.turnId;
             state.activeTurnId = scope.turnId;
+            state.pendingRetryRequestId = null;
             state.pendingThreadScopeRequestId = null;
             state.hasProviderActivity = true;
             state.lastActivitySeq = event.seq;
@@ -1423,6 +1439,7 @@ export function reduceCallEvents(
           if (state.acceptedTurnIds.includes(turnId)) {
             state.turnId = turnId;
             state.activeTurnId = turnId;
+            state.pendingRetryRequestId = null;
             state.activeForeignTurnId = null;
             state.hasProviderActivity = true;
             state.lastActivitySeq = event.seq;
@@ -1430,6 +1447,7 @@ export function reduceCallEvents(
             addUnique(state.acceptedTurnIds, turnId);
             state.turnId = turnId;
             state.activeTurnId = turnId;
+            state.pendingRetryRequestId = null;
             state.pendingThreadScopeRequestId = null;
             state.hasProviderActivity = true;
             state.lastActivitySeq = event.seq;
@@ -1542,6 +1560,8 @@ export function reduceCallEvents(
           (state.rootRequestId != null && !state.activeForeignTurnId);
         if (owned) {
           state.lastFailureSeq = event.seq;
+          state.lastFailureAt = event.createdAt;
+          state.pendingRetryRequestId = null;
           state.failures.push({
             op: "provider_error",
             turnId,
@@ -1565,6 +1585,8 @@ export function reduceCallEvents(
           (state.rootRequestId != null && !state.activeForeignTurnId);
         if (owned) {
           state.lastFailureSeq = event.seq;
+          state.lastFailureAt = event.createdAt;
+          state.pendingRetryRequestId = null;
           state.failures.push({
             op: "system_error",
             turnId,
@@ -1583,6 +1605,8 @@ export function reduceCallEvents(
           state.lastInterruptedCause = event.data.cause ?? null;
           state.activeTurnId = null;
           state.lastFailureSeq = event.seq;
+          state.lastFailureAt = event.createdAt;
+          state.pendingRetryRequestId = null;
           state.failures.push({
             op: "thread_interrupted",
             turnId: state.turnId,
@@ -1639,6 +1663,8 @@ export function reduceCallEvents(
                   (f.op === "provider_error" || f.op === "system_error"),
               );
             state.lastFailureSeq = event.seq;
+            state.lastFailureAt = event.createdAt;
+            state.pendingRetryRequestId = null;
             state.failures.push({
               op: "turn_completed",
               turnId,

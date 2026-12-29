@@ -41,7 +41,6 @@ import {
   getEnv,
   CLEAN_STATE_RESET,
   getHeadCommitSha,
-  withTimeout,
   type TaskStatus,
 } from "@aif/shared";
 import { runPlanner } from "./subagents/planner.js";
@@ -59,6 +58,7 @@ import {
 import { flushActivityQueue } from "./hooks.js";
 import { getProjectConfigRefusal } from "../seam/host-config.js";
 import { withPauseReason } from "../seam/pause-reason.js";
+import { withStageTimeout } from "../seam/provider-retry.js";
 import {
   notifyTaskBroadcast,
   notifyProjectBroadcast,
@@ -293,7 +293,8 @@ async function runStageWithTimeout(
         log.warn({ taskId, err }, "Could not capture the running task worktree");
       }
     }
-    await withTimeout(
+    await withStageTimeout(
+      taskId,
       stagePromise,
       STAGE_RUN_TIMEOUT_MS,
       `Stage ${stageLabel} timed out after ${STAGE_RUN_TIMEOUT_MS}ms`,

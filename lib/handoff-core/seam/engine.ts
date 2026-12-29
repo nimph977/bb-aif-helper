@@ -36,6 +36,13 @@ import {
 } from "./child-archiver.js";
 import { configureHandoffEnv } from "./env-source.js";
 import { setHandoffHostClient, type HandoffHostClient } from "./host-client.js";
+import {
+  hasQueuedRetry,
+  isThreadUnsettled,
+  latestRequestId,
+  readProviderRetryDecision,
+  RETRY_DECISION_WAIT_MS,
+} from "./provider-retry.js";
 import { hasReadyQueue, STAGE_HOLD_CODE, STAGE_HOLD_LIMIT_MS, stageHoldExpiredReason } from "./stage-hold.js";
 import { setHandoffLogSink, writeHandoffLog, type HandoffLogSink } from "./log-sink.js";
 import { setBbRuntimeAdapterDeps } from "./runtime-bootstrap.js";
@@ -388,6 +395,8 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   // Unfinished calls whose thread is quiet, and tasks unlocked so that the coordinator runs the stage again and
   // the adapter reattaches. Once per wait: a second unlock could hit the coordinator that has just claimed the task.
   const quietCalls = new Set<string>();
+  // Since when a failed call whose stage is not running has been waiting for bb to decide on a retry or to start it.
+  const retryWaitSince = new Map<string, number>();
   const releasedForPickup = new Set<string>();
   const releaseLockForPickup = (call: { callId: string; taskId: string; stageAttemptId: string }): void => {
     quietCalls.add(call.callId);
@@ -684,6 +693,8 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         let threadDeleted = false;
         let threadEnvironmentId: string | null = null;
         let queueReady = false;
+        let childThread: Awaited<ReturnType<HandoffCoreSdk["threads"]["get"]>> | null = null;
+        let childQueue: Awaited<ReturnType<HandoffCoreSdk["threads"]["queuedMessages"]["list"]>> = [];
 
         try {
           const [thread, queuedRows] = await Promise.all([
@@ -692,6 +703,8 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           ]);
           threadEnvironmentId = thread.environmentId ?? null;
           queueReady = hasReadyQueue(queuedRows, nowFn());
+          childThread = thread;
+          childQueue = queuedRows;
           if (thread.deletedAt != null) {
             threadDeleted = true;
           } else if (
@@ -727,7 +740,17 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         const hasLocalLiveStage = isLocalLiveStageActive(call.taskId);
         if (threadAlive && !hasLocalLiveStage) {
           const createdMs = Date.parse(call.createdAt);
-          const ageMs = Number.isFinite(createdMs) ? nowFn() - createdMs : 0;
+          let ageMs = Number.isFinite(createdMs) ? nowFn() - createdMs : 0;
+          if (ageMs >= env.AGENT_STAGE_RUN_TIMEOUT_MS) {
+            // The time a retry spent in the queue is not the agent's work, and only the events tell it.
+            if (!hydratedFromZero) {
+              const beforeReplay = reducerState;
+              await replayChildEventsFromZero().catch(() => undefined);
+              if (!reducerState.rootRequestId) reducerState = beforeReplay;
+            }
+            ageMs -= reducerState.retryWaitedMs;
+            if (hasQueuedRetry(childQueue, reducerState)) ageMs = 0;
+          }
           if (ageMs >= env.AGENT_STAGE_RUN_TIMEOUT_MS) {
             writeHandoffLog("warn", LOG_PREFIX, "Stopping timed-out orphaned runtime call", {
               callId: call.callId,
@@ -792,6 +815,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         }
 
         if (threadAlive || hasLocalLiveStage) {
+          retryWaitSince.delete(call.callId);
           if (!hasLocalLiveStage) {
             quietCalls.delete(call.callId);
             releasedForPickup.delete(call.taskId);
@@ -969,6 +993,45 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             bbThreadId,
           });
           continue;
+        }
+
+        // The failed turn may still be continued by bb: until that is ruled out, its agent keeps the stage.
+        if (!threadDeleted && !threadProvisioningFailed && (threadError || reducerState.failures.length > 0)) {
+          let mayContinue = hasQueuedRetry(childQueue, reducerState);
+          if (!mayContinue && reducerState.pendingRetryRequestId && childThread) {
+            mayContinue = isThreadUnsettled(childThread);
+          }
+          if (!mayContinue) {
+            const decision = reducerState.pendingRetryRequestId
+              ? "retry"
+              : (
+                  await readProviderRetryDecision({
+                    callRpc: sdk.plugins?.callRpc,
+                    threadId: bbThreadId,
+                    providerId: call.providerId,
+                    failedRequestId: latestRequestId(reducerState),
+                    failure: reducerState.failures.at(-1) ?? null,
+                  })
+                ).kind;
+            if (decision === "retry" || decision === "pending") {
+              const since = retryWaitSince.get(call.callId) ?? nowFn();
+              retryWaitSince.set(call.callId, since);
+              mayContinue = nowFn() - since < (deps.retryDecisionWaitMs ?? RETRY_DECISION_WAIT_MS);
+            }
+          }
+          const freshAfterDecision = isCallStillReconcilable(
+            call.callId,
+            ["running"],
+            call.taskId,
+            call.stageAttemptId,
+          );
+          if (!freshAfterDecision) continue;
+          call = freshAfterDecision;
+          if (mayContinue) {
+            if (holdTaskBarrier(call.taskId, call.stageAttemptId)) summary.heldBarriers += 1;
+            continue;
+          }
+          retryWaitSince.delete(call.callId);
         }
 
         if (threadDeleted || threadProvisioningFailed || threadError || reducerState.failures.length > 0) {
