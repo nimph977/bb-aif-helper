@@ -47,6 +47,7 @@ import {
   resolve as hostResolve,
 } from "./host-path.js";
 import { writeHandoffLog } from "./log-sink.js";
+import { isRetryUndecided } from "./provider-retry.js";
 import { isHiddenInput, sendStartNotice } from "./start-notice.js";
 
 const LOG_PREFIX = "[handoff:intake]";
@@ -79,6 +80,7 @@ export interface ThreadBridgeSdk {
     getPluginMetadata?: PluginBbSdk["threads"]["getPluginMetadata"];
   };
   environments?: Partial<Pick<PluginBbSdk["environments"], "get">>;
+  plugins?: Partial<Pick<PluginBbSdk["plugins"], "callRpc">>;
 }
 
 export type GrillingStallKind = "missing_brief_or_question" | "invalid_brief_json";
@@ -926,6 +928,14 @@ export async function confirmRuntimeCallStop(input: {
     // Best-effort event scan before stop
   }
 
+  // Asked before the queue is emptied: a retry decided on later would enter it unseen.
+  const undecided = await isRetryUndecided({
+    sdk,
+    threadId: bbThreadId,
+    providerId: call.providerId,
+    nowMs: (input.now ?? Date.now)(),
+  });
+
   // Cancel ONLY queued messages belonging to this call
   try {
     const queued = await sdk.threads.queuedMessages.list({ threadId: bbThreadId });
@@ -959,6 +969,11 @@ export async function confirmRuntimeCallStop(input: {
       stopRequested: true,
       now: nowIso,
     });
+    return false;
+  }
+
+  if (undecided) {
+    updateRuntimeCall(sqlite, call.callId, { state: "stop_pending", stopRequested: true, now: nowIso });
     return false;
   }
 

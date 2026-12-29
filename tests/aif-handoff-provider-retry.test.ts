@@ -78,8 +78,10 @@ const decision = (requestId: string, kind: "retry" | "decline") => ({
   decision: kind === "retry" ? { kind, reason: "Rate limited", sendAt: 2 } : { kind, reason: "beyond-maximum-wait" },
 });
 
-function events(all: readonly ThreadEventRow[], args: { afterSeq?: string; limit?: string; order?: string }): ThreadEventRow[] {
-  const rows = all.filter((e) => e.seq > Number(args.afterSeq ?? 0));
+type EventArgs = { afterSeq?: string; limit?: string; order?: string; types?: string[] };
+
+function events(all: readonly ThreadEventRow[], args: EventArgs): ThreadEventRow[] {
+  const rows = all.filter((e) => e.seq > Number(args.afterSeq ?? 0) && (!args.types || args.types.includes(e.type)));
   if (args.order === "desc") rows.reverse();
   return rows.slice(0, Number(args.limit ?? 100));
 }
@@ -99,13 +101,16 @@ function setup(t: test.TestContext) {
   return { sqlite, root };
 }
 
+/** `decision.get` that never answers. */
+const HANG = "hang";
+
 type Step = { events?: ThreadEventRow[]; status: Status; queue?: QueueRow[]; decision?: unknown };
 
 /** One planner call. Every look at the events moves the thread to its next step and the clock by `stepMs`. */
 async function runStage(
   t: test.TestContext,
   steps: (marker: string) => Step[],
-  opts: { stepMs?: number; providerId?: string; abortAt?: number; cancelAt?: number } = {},
+  opts: { stepMs?: number; providerId?: string; abortAt?: number; cancelAt?: number; retryWaitMs?: number } = {},
 ) {
   const { sqlite, root } = setup(t);
   const providerId = opts.providerId ?? "claude-code";
@@ -140,7 +145,7 @@ async function runStage(
       callRpc: async () => {
         const answer = step().decision ?? null;
         if (answer instanceof Error) throw answer;
-        return answer;
+        return answer === HANG ? new Promise(() => undefined) : answer;
       },
     },
     threads: {
@@ -156,7 +161,7 @@ async function runStage(
       output: async () => ({ output: null }),
       stop: async () => { stops += 1; return stopOk(); },
       events: {
-        list: async (args: { afterSeq?: string; limit?: string; order?: string }) => {
+        list: async (args: EventArgs) => {
           polls += 1;
           nowMs += opts.stepMs ?? 5_000;
           if (polls === opts.cancelAt) sqlite.prepare("UPDATE aifh_runtime_calls SET state = 'cancelled', stop_requested = 1").run();
@@ -171,7 +176,7 @@ async function runStage(
     },
   } as unknown as BbRuntimeSdk;
   const adapter = createBbRuntimeAdapter({
-    sdk, sqlite, pollIntervalMs: 1, now: () => nowMs,
+    sdk, sqlite, pollIntervalMs: 1, now: () => nowMs, retryDecisionWaitMs: opts.retryWaitMs,
     resolveTaskThreadContext: () => ({ projectId: "p", parentThreadId: "thr_parent", environmentId: "env_1", hostId: "h", rootPath: root }),
     resolveStageSelection: () => ({ providerId, model: "claude-opus-5-5" }),
   });
@@ -201,6 +206,8 @@ test("Provider retry: the real answer of decision.get is understood, and only fo
   assert.equal(parseRetryDecision(decision("req_A", "decline"), "req_A"), "no_retry");
   assert.equal(parseRetryDecision(decision("req_A", "retry"), "req_B"), null);
   assert.equal(parseRetryDecision(null, "req_A"), null);
+  assert.equal(parseRetryDecision(decision("req_A", "decline"), null), null, "the failed request is not known");
+  assert.equal(parseRetryDecision({ decision: { kind: "decline" } }, "req_A"), null, "the decision names no request");
 });
 
 test("Provider retry: the stage waits for the queued retry and takes its result, also between the queue and the turn", async (t) => {
@@ -298,9 +305,144 @@ test("Provider retry: a stop ends the wait and takes the retry out of the queue"
 
 test("Provider retry: a stop that only the journal knows ends the wait for a decision", async (t) => {
   const res = await runStage(t, (marker) => [{ status: "error", events: firstTurn(marker) }, { status: "error" }], { cancelAt: 4 });
-  assert.equal(res.error?.adapterCode, "bb_stopped");
-  assert.equal(res.state, "cancelled");
-  assert.ok(res.polls <= 6, String(res.polls));
+  // Not confirmed while bb may still queue a retry: the engine goes on with it.
+  assert.equal(res.error?.adapterCode, "bb_stop_pending");
+  assert.equal(res.state, "stop_pending");
+  assert.equal(res.stops, 1);
+  assert.ok(res.polls <= 10, String(res.polls));
+});
+
+test("Provider retry: a decision that names no request does not end the stage", async (t) => {
+  const unnamed: Step = { status: "error", decision: { decision: { kind: "decline" } } };
+  const res = await runStage(t, (marker) => [{ ...unnamed, events: firstTurn(marker) }, unnamed, unnamed, ...retried()]);
+  assert.equal(res.text, "The plan");
+});
+
+test("Provider retry: a decision.get that never answers holds neither the stage nor a stop", async (t) => {
+  const hung: Step = { status: "error", decision: HANG };
+  await t.test("stage", async (t) => {
+    const res = await runStage(t, (marker) => [{ ...hung, events: firstTurn(marker) }, hung], { stepMs: 5, retryWaitMs: 40 });
+    assert.equal(res.error?.category, "rate_limit");
+    assert.equal(res.state, "failed");
+  });
+  await t.test("stop", async (t) => {
+    const res = await runStage(t, (marker) => [{ ...hung, events: firstTurn(marker) }, hung], { stepMs: 500, retryWaitMs: 40, abortAt: 2 });
+    assert.equal(res.state, "stop_pending");
+    assert.equal(res.stops, 1);
+  });
+});
+
+test("Provider retry: a retry queued after the stop does not wake the agent", async (t) => {
+  for (const outcome of ["retried", "declined", "never decided"] as const) {
+    await t.test(outcome, async (t) => {
+      const { sqlite, root } = setup(t);
+      const project = createProject({ name: "Stop", rootPath: root })!;
+      const failedAt = Date.parse("2026-12-10T02:00:00.000Z");
+      const iso = new Date(failedAt).toISOString();
+      sqlite.prepare(
+        `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, stage_attempt_id, created_at, updated_at)
+         VALUES ('task_s', ?, 'Stop', 'planning', 'ai', 1, 'attempt_s', ?, ?)`,
+      ).run(project.id, iso, iso);
+      const call = createRuntimeCall(sqlite, {
+        taskId: "task_s", stageAttemptId: "attempt_s", workflowKind: "planner", logicalSlot: "planner", iteration: 1, bbThreadId: CHILD,
+        environmentId: "env_1", providerId: "claude-code", model: "claude-opus-5-5", marker: "m", rootRequestId: "req_A", turnId: "turn_1",
+        cursorSeq: 5, state: "stop_pending", now: iso,
+      });
+      let nowMs = failedAt + 1_000;
+      let answer: unknown = null;
+      let queue: QueueRow[] = [];
+      const sdk = {
+        providers: { list: async () => [], models: async () => ({ models: [], selectedOnlyModels: [] }) },
+        projects: { commands: async () => ({ commands: [] }) },
+        plugins: { callRpc: async () => answer },
+        threads: {
+          spawn: async () => { throw new Error("unexpected spawn"); },
+          send: async () => { throw new Error("unexpected send"); },
+          // As in bb: a stop leaves a failed thread failed.
+          get: async () => makeThreadResponse({ id: CHILD, projectId: "p", environmentId: "env_1", status: "error", runtime: threadRuntime("error") }),
+          stop: async () => stopOk("error"),
+          archive: async () => ({ archivedCount: 0, threadIds: [] }),
+          list: async () => [],
+          output: async () => ({ output: null }),
+          events: { list: async (args: EventArgs) => events(firstTurn("m", failedAt), args) },
+          queuedMessages: { list: async () => queue, delete: async ({ queuedMessageId }: { queuedMessageId: string }) => { queue = queue.filter((row) => row.id !== queuedMessageId); } },
+        },
+      } as unknown as BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk;
+      const engine = startHandoffCore({ sqlite, sdk, autoStart: false, pollIntervalMs: MINUTE, now: () => nowMs });
+      t.after(() => engine.stop());
+      const state = () => getRuntimeCallById(sqlite, call.callId)!.state;
+      await engine.reconcileNow();
+      assert.equal(state(), "stop_pending", "bb may still queue a retry");
+      if (outcome === "never decided") {
+        nowMs += MINUTE;
+      } else {
+        if (outcome === "retried") queue = [retryRow("req_A")];
+        answer = decision("req_A", outcome === "retried" ? "retry" : "decline");
+      }
+      await engine.reconcileNow();
+      assert.equal(state(), "cancelled");
+      assert.deepEqual(queue, []);
+    });
+  }
+});
+
+test("Provider retry: after a restart the lock of a waiting task never runs out", async (t) => {
+  const { sqlite, root } = setup(t);
+  const project = createProject({ name: "Lock", rootPath: root })!;
+  const failedAt = Date.now() - 3 * 60 * MINUTE;
+  const iso = new Date(failedAt).toISOString();
+  // bb itself was down for longer than the lock lasts: the lock and the heartbeat are both dead.
+  sqlite.prepare(
+    `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, stage_attempt_id, stage_started_at, last_heartbeat_at, created_at, updated_at)
+     VALUES ('task_l', ?, 'Lock', 'planning', 'ai', 0, 'old', ?, 'attempt_l', ?, ?, ?, ?)`,
+  ).run(project.id, iso, iso, iso, iso, iso);
+  const call = createRuntimeCall(sqlite, {
+    taskId: "task_l", stageAttemptId: "attempt_l", workflowKind: "planner", logicalSlot: "planner", iteration: 1, bbThreadId: CHILD,
+    environmentId: "env_1", providerId: "claude-code", model: "claude-opus-5-5", marker: "m", rootRequestId: "req_A", turnId: "turn_1",
+    cursorSeq: 5, state: "running", now: iso,
+  });
+  let ahead = 0;
+  let spawns = 0;
+  const sdk = {
+    providers: { list: async () => [], models: async () => ({ models: [], selectedOnlyModels: [] }) },
+    projects: { commands: async () => ({ commands: [] }) },
+    plugins: { callRpc: async () => decision("req_A", "retry") },
+    threads: {
+      spawn: async () => { spawns += 1; throw new Error("unexpected spawn"); },
+      send: async () => { throw new Error("unexpected send"); },
+      get: async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: "p", environmentId: "env_1", status: "error", runtime: threadRuntime("error") }),
+      stop: async () => { throw new Error("unexpected stop"); },
+      archive: async () => ({ archivedCount: 0, threadIds: [] }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: { list: async (args: EventArgs) => events(firstTurn("m", failedAt), args) },
+      queuedMessages: { list: async () => [retryRow("req_A")] },
+    },
+  } as unknown as BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk;
+  const engine = startHandoffCore({ sqlite, sdk, autoStart: false, pollIntervalMs: MINUTE, now: () => Date.now() + ahead });
+  t.after(() => engine.stop());
+  for (let hour = 0; hour < 4; hour += 1) {
+    ahead = hour * 60 * MINUTE;
+    // The whole tick, with the coordinator that looks for unlocked and stale tasks.
+    await engine.pollOnce();
+    const task = findTaskById("task_l")!;
+    assert.equal(spawns, 0);
+    assert.equal(task.status, "planning");
+    assert.equal(getRuntimeCallById(sqlite, call.callId)!.state, "running");
+    assert.ok(Date.parse(task.lockedUntil!) >= Date.now() + ahead + 64 * MINUTE, "each look renews the lock");
+  }
+});
+
+test("Provider retry: only the time when every running call waits is taken out of the limit", () => {
+  const id = "task_parallel";
+  setStageRetryWaiting(id, "review", false, 0);
+  setStageRetryWaiting(id, "security", false, 0);
+  setStageRetryWaiting(id, "review", true, 100);
+  assert.equal(getStageRetryWaitMs(id, 1_000), 0, "security still works");
+  setStageRetryWaiting(id, "security", null, 1_000);
+  assert.equal(getStageRetryWaitMs(id, 1_500), 500, "only the waiting call is left");
+  setStageRetryWaiting(id, "review", false, 2_000);
+  assert.equal(getStageRetryWaitMs(id, 9_000), 1_000);
 });
 
 test("Provider retry: the time limit of a stage does not count the wait, but still ends the stage", async () => {
@@ -320,10 +462,17 @@ test("Provider retry: the time limit of a stage does not count the wait, but sti
     const tookMs = await limit(() => {
       setStageRetryWaiting("task_limit", "a", true, Date.now());
       setStageRetryWaiting("task_limit", "b", true, Date.now());
-      setTimeout(() => setStageRetryWaiting("task_limit", "a", false, Date.now()), 200);
-      setTimeout(() => setStageRetryWaiting("task_limit", "b", false, Date.now()), 300);
+      setTimeout(() => setStageRetryWaiting("task_limit", "a", null, Date.now()), 200);
+      setTimeout(() => setStageRetryWaiting("task_limit", "b", null, Date.now()), 300);
     });
     assert.ok(tookMs >= 390, String(tookMs));
+    // One waits, the other works: the clock goes on.
+    const mixedMs = await limit(() => {
+      setStageRetryWaiting("task_limit", "a", true, Date.now());
+      setStageRetryWaiting("task_limit", "b", false, Date.now());
+      setTimeout(() => setStageRetryWaiting("task_limit", "a", null, Date.now()), 300);
+    });
+    assert.ok(mixedMs < 200, String(mixedMs));
   } finally {
     clearInterval(keepAlive);
   }
@@ -382,7 +531,7 @@ test("Provider retry: after a restart of the plugin the same agent keeps the sta
           archive: async () => ({ archivedCount: 0, threadIds: [] }),
           list: async () => [],
           output: async () => ({ output: null }),
-          events: { list: async (args: { afterSeq?: string; limit?: string; order?: string }) => events(scenario.events, args) },
+          events: { list: async (args: EventArgs) => events(scenario.events, args) },
           queuedMessages: { list: async () => scenario.queue ?? [] },
         },
       } as unknown as BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk;

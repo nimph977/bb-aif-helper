@@ -1011,6 +1011,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                     providerId: call.providerId,
                     failedRequestId: latestRequestId(reducerState),
                     failure: reducerState.failures.at(-1) ?? null,
+                    timeoutMs: deps.retryDecisionWaitMs,
                   })
                 ).kind;
             if (decision === "retry" || decision === "pending") {

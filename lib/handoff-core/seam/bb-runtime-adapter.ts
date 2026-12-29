@@ -6,6 +6,7 @@ import { pauseError } from "./pause-reason.js";
 import {
   getStageRetryWaitMs,
   hasQueuedRetry,
+  isRetryUndecided,
   isThreadUnsettled,
   latestRequestId,
   readProviderRetryDecision,
@@ -1586,6 +1587,22 @@ export function createBbRuntimeAdapter(
     const knownRequestIds = new Set(Object.keys(reducerState.requestGraph));
     if (call.rootRequestId) knownRequestIds.add(call.rootRequestId);
 
+    // 0. A retry that is still being decided on would enter the queue after we have emptied it.
+    const retryUndecided = () =>
+      isRetryUndecided({
+        sdk: deps.sdk,
+        threadId: bbThreadId,
+        providerId: call.providerId,
+        nowMs: nowFn(),
+        timeoutMs: deps.retryDecisionWaitMs,
+      });
+    const decisionDeadline = nowFn() + confirmTimeoutMs;
+    let undecided = await retryUndecided();
+    while (undecided && nowFn() < decisionDeadline) {
+      await sleepWithAbort(pollMs);
+      undecided = await retryUndecided();
+    }
+
     // 1. Cancel ONLY queued messages belonging to our call
     try {
       const queued = await deps.sdk.threads.queuedMessages.list({ threadId: bbThreadId });
@@ -1692,6 +1709,7 @@ export function createBbRuntimeAdapter(
     const requiresPreTurnSettleCheck = abortKind === "stall" && !hadAcceptedTurn;
 
     if (
+      !undecided &&
       !requiresPreTurnSettleCheck &&
       stopResult?.progress === "complete" &&
       (stopResult.status === "idle" || stopResult.status === "error")
@@ -1740,7 +1758,8 @@ export function createBbRuntimeAdapter(
     const preTurnSettleMs = Math.min(Math.max(pollMs * 2, 100), 1_500);
     let lastThread: ThreadResponse | null = null;
     let firstConfirmedIdleAtMs: number | null = null;
-    while (true) {
+    // Still undecided: the stop stays pending, and the engine goes on confirming it.
+    while (!undecided) {
       try {
         const [thread, queuedRows] = await Promise.all([
           deps.sdk.threads.get({ threadId: bbThreadId }),
@@ -2231,6 +2250,7 @@ export function createBbRuntimeAdapter(
       }
     };
 
+    setStageRetryWaiting(call.taskId, call.callId, false, nowFn());
     try {
     while (true) {
       throwIfEngineStopped(deps);
@@ -2772,6 +2792,7 @@ export function createBbRuntimeAdapter(
           providerId: input.providerId,
           failedRequestId: latestRequestId(state),
           failure: latestFailure,
+          timeoutMs: retryWaitMs,
         });
         const pluginAbsent = decisionResult.kind === "absent";
 
@@ -2859,7 +2880,7 @@ export function createBbRuntimeAdapter(
     }
     } finally {
       unsubscribeSettled?.();
-      setStageRetryWaiting(call.taskId, call.callId, false, nowFn());
+      setStageRetryWaiting(call.taskId, call.callId, null, nowFn());
     }
   }
 
