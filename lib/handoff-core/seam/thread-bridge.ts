@@ -49,6 +49,7 @@ import {
 import { writeHandoffLog } from "./log-sink.js";
 import { isRetryUndecided } from "./provider-retry.js";
 import { isHiddenInput, sendStartNotice } from "./start-notice.js";
+import { closeUnstartedThread } from "./unstarted-thread.js";
 
 const LOG_PREFIX = "[handoff:intake]";
 
@@ -73,7 +74,7 @@ type ThreadQueuedMessage = Awaited<
 >[number];
 
 export interface ThreadBridgeSdk {
-  threads: Pick<PluginBbSdk["threads"], "get" | "list" | "stop"> & Partial<Pick<PluginBbSdk["threads"], "send">> & {
+  threads: Pick<PluginBbSdk["threads"], "get" | "list" | "stop"> & Partial<Pick<PluginBbSdk["threads"], "send" | "archive">> & {
     events: Pick<PluginBbSdk["threads"]["events"], "list">;
     queuedMessages: Pick<PluginBbSdk["threads"]["queuedMessages"], "list"> &
       Partial<Pick<PluginBbSdk["threads"]["queuedMessages"], "delete">>;
@@ -789,7 +790,7 @@ function parseTurnIdList(raw: string): string[] {
   }
 }
 
-function isOwnedQueuedRow(
+export function isOwnedQueuedRow(
   row: ThreadQueuedMessage,
   knownRequestIds: ReadonlySet<string>,
   marker?: string | null,
@@ -801,7 +802,7 @@ function isOwnedQueuedRow(
   return row.content.some((part) => part.type === "text" && part.text.includes(marker));
 }
 
-function isLiveQueuedRow(row: ThreadQueuedMessage): boolean {
+export function isLiveQueuedRow(row: ThreadQueuedMessage): boolean {
   return row.state !== "failed_exhausted" && row.waitingOn?.kind !== "superseded";
 }
 
@@ -1062,6 +1063,16 @@ export async function confirmRuntimeCallStop(input: {
       updateRuntimeCall(sqlite, call.callId, {
         state: "cancelled",
         stopRequested: true,
+        now: nowIso,
+      });
+      return true;
+    }
+
+    if (await closeUnstartedThread({ sdk, threadId: bbThreadId, thread, queuedRows })) {
+      updateRuntimeCall(sqlite, call.callId, {
+        state: "cancelled",
+        stopRequested: true,
+        archivedAt: nowIso,
         now: nowIso,
       });
       return true;

@@ -54,11 +54,14 @@ import {
   confirmRuntimeCallStop,
   createHandoffThreadBridge,
   ensureThreadBridgeTables,
+  isLiveQueuedRow,
+  isOwnedQueuedRow,
   locateChildThreadForCall,
   type HandoffThreadBridge,
   type ThreadBridgeDeps,
   type ThreadBridgeSdk,
 } from "./thread-bridge.js";
+import { closeUnstartedThread } from "./unstarted-thread.js";
 
 const LOG_PREFIX = "[handoff:engine]";
 export const DEFAULT_UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
@@ -129,6 +132,8 @@ function isChildThreadAliveForBarrier(
   marker: string,
 ): boolean {
   if (
+    // Never started: its message may be on its way out of the queue, where it is not listed any more.
+    thread.status === "pending" ||
     thread.status === "active" ||
     thread.status === "starting" ||
     thread.status === "stopping"
@@ -762,12 +767,27 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             let stopConfirmed = false;
             try {
               const stopRes = await sdk.threads.stop({ threadId: bbThreadId });
-              if (stopRes && typeof stopRes === "object" && "progress" in stopRes && stopRes.progress === "complete") {
+              if (stopRes?.progress === "complete" && stopRes.status !== "pending") {
                 stopConfirmed = true;
               } else {
                 const postThread = await sdk.threads.get({ threadId: bbThreadId });
-                const postQueued = await sdk.threads.queuedMessages.list({ threadId: bbThreadId });
-                stopConfirmed = !isChildThreadAliveForBarrier(postThread, postQueued, knownRequestIds, call.marker);
+                let postQueued = await sdk.threads.queuedMessages.list({ threadId: bbThreadId });
+                if (postThread.status === "pending") {
+                  // The stop has done nothing: the message would still start the agent later.
+                  for (const row of postQueued) {
+                    if (isLiveQueuedRow(row) && isOwnedQueuedRow(row, knownRequestIds, call.marker)) {
+                      await sdk.threads.queuedMessages.delete?.({ threadId: bbThreadId, queuedMessageId: row.id });
+                    }
+                  }
+                  postQueued = await sdk.threads.queuedMessages.list({ threadId: bbThreadId });
+                }
+                stopConfirmed =
+                  (await closeUnstartedThread({
+                    sdk,
+                    threadId: bbThreadId,
+                    thread: postThread,
+                    queuedRows: postQueued,
+                  })) || !isChildThreadAliveForBarrier(postThread, postQueued, knownRequestIds, call.marker);
               }
             } catch {
               stopConfirmed = false;

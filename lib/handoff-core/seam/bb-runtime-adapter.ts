@@ -71,6 +71,7 @@ import {
 import { getCachedArtifactsLanguage } from "./host-config.js";
 import { readSdkErrorDetails } from "./child-archiver.js";
 import { writeHandoffLog } from "./log-sink.js";
+import { closeUnstartedThread } from "./unstarted-thread.js";
 
 type ProviderInfo = Awaited<ReturnType<PluginBbSdk["providers"]["list"]>>[number];
 type ThreadQueuedMessage = Awaited<ReturnType<PluginBbSdk["threads"]["queuedMessages"]["list"]>>[number];
@@ -878,6 +879,13 @@ function getConsumedCompletedCalls(deps: BbRuntimeAdapterDeps): Set<string> {
   return set;
 }
 
+/** How long a sent turn may show no activity: the same limit that `subagentQuery.ts` applies to a started call. */
+function firstActivityLimitMs(transport: RuntimeRunInput["transport"]): number {
+  if (transport === RuntimeTransport.API) return Number.POSITIVE_INFINITY;
+  const limitMs = getEnv().AGENT_FIRST_ACTIVITY_TIMEOUT_MS * (transport === RuntimeTransport.CLI ? 2 : 1);
+  return limitMs > 0 ? limitMs : Number.POSITIVE_INFINITY;
+}
+
 /** Shortly before the time limit of the stage, whose own error would hide why the stage was still open. */
 function stageHoldDeadline(taskId: string, nowMs: number): number {
   if (getActiveStageAbortController(taskId) === null) return Number.POSITIVE_INFINITY;
@@ -1619,10 +1627,10 @@ export function createBbRuntimeAdapter(
       // Proceed to stop anyway
     }
 
-    const finalizeConfirmedStop = async (): Promise<never> => {
+    const finalizeConfirmedStop = async (alreadyArchived = false): Promise<never> => {
       const stoppedAt = new Date(nowFn()).toISOString();
-      let archivedAt: string | undefined;
-      if (abortKind === "stall" && deps.sdk.threads.archive) {
+      let archivedAt: string | undefined = alreadyArchived ? stoppedAt : undefined;
+      if (!alreadyArchived && abortKind === "stall" && deps.sdk.threads.archive) {
         try {
           await deps.sdk.threads.archive({ threadId: bbThreadId });
           archivedAt = stoppedAt;
@@ -1800,6 +1808,10 @@ export function createBbRuntimeAdapter(
           return await finalizeConfirmedStop();
         }
 
+        if (await closeUnstartedThread({ sdk: deps.sdk, threadId: bbThreadId, thread: lastThread, queuedRows })) {
+          return await finalizeConfirmedStop(true);
+        }
+
         // Thread woke up or remained active/starting after a prior stop(): re-issue stop().
         firstConfirmedIdleAtMs = null;
         const stillLive =
@@ -1918,6 +1930,8 @@ export function createBbRuntimeAdapter(
     let retryWaitStartedAtMs: number | null = null;
     let retryGraceStartedAtMs: number | null = null;
     let retryWaitReported = false;
+    // The first message still waited in the queue of bb at this time: the agent has not been given its turn yet.
+    let queuedAtMs: number | null = null;
     let lastEmittedCursorSeq = state.cursorSeq;
     let lastPersistedPendingEnvSwitchTurnId: string | null = call.pendingEnvSwitchTurnId;
     let lastObservedEnvironmentId: string = call.switchedEnvironmentId ?? call.environmentId;
@@ -2712,6 +2726,33 @@ export function createBbRuntimeAdapter(
           message: "BB child thread waits for a retry of its failed turn",
           data: { bbThreadId, turnId: state.turnId, cursorSeq: state.cursorSeq },
         });
+      }
+
+      // Waiting for a free slot is not a hung agent. A sign of life ends the watch of `subagentQuery.ts`, which counts
+      // from the start of the call; from the moment the turn is sent the same limit is applied here.
+      if (!state.rootRequestId && liveOwnedQueue.length > 0) {
+        if (queuedAtMs === null) {
+          runInput.execution?.onEvent?.({
+            type: "bb:activity",
+            timestamp: new Date(nowFn()).toISOString(),
+            level: "debug",
+            message: "BB child thread waits in the queue for its first turn",
+            data: { bbThreadId, turnId: null, cursorSeq: state.cursorSeq },
+          });
+        }
+        queuedAtMs = nowFn();
+      } else if (queuedAtMs !== null) {
+        if (state.hasProviderActivity || state.failures.length > 0) {
+          queuedAtMs = null;
+        } else if (nowFn() - queuedAtMs >= firstActivityLimitMs(runInput.transport)) {
+          writeHandoffLog("warn", LOG_PREFIX, "No activity of the agent since its first message left the queue", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+            waitedMs: nowFn() - queuedAtMs,
+          });
+          return await confirmStopProtocol(deps, call, bbThreadId, state, "stall");
+        }
       }
 
       // Find the newest failure that is NOT superseded by an active or newer request
